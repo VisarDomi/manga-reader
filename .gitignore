@@ -4,7 +4,7 @@ dist/
 node_modules/
 .ios-debug/
 .idea/
-filters-hitomi.txt
+filters-*.txt
 /.repomixignore
 /repomix.config.json
 /repomix-output.txt
