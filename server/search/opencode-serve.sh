@@ -20,4 +20,4 @@ export XDG_CONFIG_HOME="$root/opencode/config" XDG_STATE_HOME="$root/opencode/st
 export OPENCODE_CONFIG="$(dirname "$(readlink -f "$0")")/opencode.json"
 export OPENCODE_DISABLE_PROJECT_CONFIG=1 OPENCODE_DISABLE_CLAUDE_CODE=1 OPENCODE_DISABLE_FILEWATCHER=1 OPENCODE_DISABLE_FFF=1
 cd "$root/workspace"
-exec "${OPENCODE:-$HOME/.nvm/versions/node/v22.19.0/bin/opencode}" serve --hostname 127.0.0.1 --port 7712
+exec "${OPENCODE:-$HOME/.nvm/current/bin/opencode}" serve --hostname 127.0.0.1 --port 7712
