@@ -1,5 +1,10 @@
 # Manga-reader
-Native iPhone apps that rework the supported providers into a fast reader.
+Native iPhone reader apps for seven manga sites, built from one Swift codebase and one Xcode target.
+
+What makes it hard: sites throttle. One request gate per site owns all of its traffic, with limits
+from measurement. An HTTP 429 cuts the site's limit by a quarter, and the app waits out the full
+Retry-After ([Site.swift](apps/ios/Core/Sources/MangaSources/Site.swift)). The gate journals each wait
+before it sends, so a relaunch or a reboot cannot reset it.
 
 ## What?
 The apps change the UI of the supported providers so that it's easier to read. Features:
