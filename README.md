@@ -1,5 +1,5 @@
 # Manga-reader
-Native iPhone apps (Asura, Scythe, Yaksha, QiScans, Lua, EzScans, Violet) that rework the supported providers into a fast reader.
+Native iPhone apps that rework the supported providers into a fast reader.
 
 ## What?
 The apps change the UI of the supported providers so that it's easier to read. Features:
