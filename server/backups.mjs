@@ -10,11 +10,11 @@ import path from 'node:path';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { durableWrite, privateDirectory } from './durable.mjs';
-import { SEARCH_ROOT, Search, SearchInputError, searchModelsFromEnvironment } from './search.mjs';
+import { PROVIDERS, SEARCH_ROOT, Search, SearchInputError, searchModelsFromEnvironment } from './search.mjs';
 
+export { PROVIDERS };
 export const PORT = 7711;
 export const ROOT = path.join(os.homedir(), '.local/share/manga-reader/backups');
-export const PROVIDERS = ['asurascans', 'ezmanga', 'qimanga', 'yakshacomics', 'scythescans', 'luacomic', 'violetscans'];
 const LIMIT = 5 * 1024 * 1024;
 const SEARCH_LIMIT = 1024 * 1024;
 

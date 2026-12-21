@@ -31,13 +31,12 @@ public final class PCRoutes {
         let isHome: Bool
     }
 
-    // Seconds a long request (a Home search, which the PC hands to a language model) may take.
+    // Seconds a long request (a Home search, answered by the search service on Hetzner) may take.
     static let slowWait: TimeInterval = 150
 
     let home: Route
     let away: Route?
-    // The same addresses for long requests: sessions whose whole-exchange limit is `slowWait`.
-    let homeSlow: Route
+    // The public route's long-request session, whose whole-exchange limit is `slowWait`.
     let awaySlow: Route?
     private let key: String
     private let now: @MainActor () -> Date
@@ -57,8 +56,6 @@ public final class PCRoutes {
         let trust = LocalTrust(host: home.host ?? "", certificate: certificate)
         self.home = Route(base: home, http: HTTPClient(.init(trust: trust, connectionsPerHost: 2, requestTimeout: away == nil ? Self.homeAlone : Self.homeWait,
                                                              resourceTimeout: Self.homeAlone, configure: configure)), isHome: true)
-        homeSlow = Route(base: home, http: HTTPClient(.init(trust: trust, connectionsPerHost: 2, requestTimeout: Self.slowWait,
-                                                            resourceTimeout: Self.slowWait, configure: configure)), isHome: true)
         awaySlow = away.map { Route(base: $0.base, http: HTTPClient(.init(connectionsPerHost: 2, requestTimeout: Self.slowWait,
                                                                           resourceTimeout: Self.slowWait, configure: configure)), isHome: false) }
     }
@@ -76,14 +73,11 @@ public final class PCRoutes {
         return try await ask(reached.route, resource, method: "PUT", body: body, timeout: reached.route.isHome ? Self.homeAlone : nil)
     }
 
-    // A request that can take long (a Home search): `probe` (a quick read) finds the address that
-    // answers, then the request goes there once, allowed `timeout` seconds. Its failure is the
-    // failure: the address just answered, so a slow answer does not start the 45 s skip.
-    public func slow(_ resource: String, method: String = "GET", body: Data? = nil, probe: String, timeout: TimeInterval) async throws -> HTTPResponse {
-        let reached = try await reach(probe)
-        guard (200..<300).contains(reached.response.status) else { return reached.response }
-        let route = reached.route.isHome ? homeSlow : (awaySlow ?? homeSlow)
-        return try await ask(route, resource, method: method, body: body, timeout: min(timeout, Self.slowWait), marksHome: false)
+    // Home search always uses the public HTTPS route (Hetzner), with the same key as Load/Save.
+    // It never asks home or requires the PC to be up; without a public route there is no search.
+    public func publicSlow(_ resource: String, method: String = "GET", body: Data? = nil, timeout: TimeInterval) async throws -> HTTPResponse {
+        guard let awaySlow else { throw URLError(.unsupportedURL) }
+        return try await ask(awaySlow, resource, method: method, body: body, timeout: min(timeout, Self.slowWait), marksHome: false)
     }
 
     private func reach(_ resource: String) async throws -> (response: HTTPResponse, route: Route) {

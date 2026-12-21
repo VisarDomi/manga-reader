@@ -48,9 +48,9 @@ Home
   at its last page, a newer (unread) one at its top. Locked chapters do not open.
 - The end of the list shows "Loaded N of M series" and, while the PC answers,
   **Load** and **Save**.
-- Above the first card, while the PC answers and its language model says hi, a search box
-  ("Search for…"; no button). Enter sends the text and the catalog's titles to the PC
-  (server/README.md, "Home search"); the series its model thinks were meant move to the top,
+- Above the first card, while the Hetzner search service answers and its language model says hi,
+  a search box ("Search for…"; no button). Enter sends the text and the catalog's titles to that
+  service (server/README.md, "Home search"); the series its model thinks were meant move to the top,
   best first, each with its confidence as a percentage at the card's top right ("95%"), the
   rest following in their usual order without one, and Home shows the top. A spinner shows
   meanwhile; a new Enter replaces a running search. Emptying the box (or Enter with nothing
@@ -141,12 +141,13 @@ Rules that keep it fast:
 | `Core/Sources/MangaSources/SiteTransfers.swift` | Durable, sequential background image handoff through the same provider gate. |
 | `Core/Sources/MangaLibrary/Downloads.swift` | `MetadataQueue` (screen work before background work), `ChapterSource` (saved chapters and lists first, the site when needed), `ImageFiles` (the only owner of image bytes; cover rechecks). |
 | `Core/Sources/MangaLibrary/Library.swift` | The catalog walk, the download plan, pruning, page sizes recorded from images, positions, the hand-off to iOS's background session and background refresh. |
-| `Core/Sources/MangaLibrary/HomeSearch.swift` | Home search: the `HomeSearch` state machine, `SearchOrder`, `PCSearch` (the PC's search, long requests through `PCRoutes.slow`). |
+| `Core/Sources/MangaLibrary/HomeSearch.swift` | Home search: the `HomeSearch` state machine, `SearchOrder`, `PCSearch` (the Hetzner search service, direct public route through `PCRoutes.publicSlow`). |
 | `Core/Sources/MangaLibrary/Store.swift` | Reading progress (`database.json`), saved chapters and lists (`chapters/`), `withNewerChapters`, the catalog as last seen. |
 | `MangaReader/HomeScreen.swift` | Home: the search box, cards, chapter colours and taps, status line, Load/Save. |
 | `MangaReader/ReaderScreen.swift` | UIKit viewport and session binding. |
 | `MangaReader/ReadingSession.swift` | Reader document, preparation/retries, priority and progress/resume mapping. |
 | `MangaReader/PCSave.swift` | The PC Load/Save client and the PC's address/key (shared with search). |
+| `Core/Sources/MangaLibrary/PCRoutes.swift` | Home-first routes for PC Load/Save and CA trust; the direct public HTTPS route for Home search. |
 | `Core/Package.swift` | The `MangaSources` and `MangaLibrary` modules (see Modules). |
 | `Kit/` | Vendored NativeKit. Do not edit here (see Rules). |
 | `Resources/Info.plist` | The shared Info.plist; the builder sets `READER_PROVIDER`, `READER_DISPLAY_NAME` and `READER_ORIGIN` from `providers.json`. Background fetch, the refresh task ID, local network access for the PC. |
@@ -450,7 +451,7 @@ how to measure them.
   and Yaksha's three were 17000-pixel pages appearing, since drawn in slices
   prepared off the main thread.
 
-## PC Load, Save and search
+## PC Load/Save and Home search
 
 Save replaces the PC's copy of this site's reading state with the phone's; Load
 replaces the phone's positions for this site with the PC's, even if older. Other
@@ -459,13 +460,16 @@ site's positions or a repeated series; an empty save is a valid Load. Nothing is
 automatic: no merging, polling or background backup. The controls show only while
 the PC answers. The server is in [server/README.md](../../server/README.md).
 
-Search (Home's box) uses the same addresses and key. Its two calls can take long (the PC asks
-a language model): `PCRoutes.slow` first asks Load/Save's quick status to find the address that
-answers, then sends the call there once, on its own session (100 s for the status, 140 s for a
-search). A slow answer at home does not start the 45 s skip below.
+Search (Home's box) uses the same key, but it is served by Hetzner directly
+(`manga-search.service`, behind `https://pc-apps.veron3.space/manga`) and does not
+depend on the PC or the home network. `PCRoutes.publicSlow` sends its two long
+requests to the public HTTPS route once, never to the home address and never
+gated on Load/Save's PC status: 100 s for `/status`, 140 s for a search. So search
+works on any network that can reach Hetzner (the path falls back to nothing; it
+never tries a foreign `192.168.1.197`). A missing HTTPS `publicURL` hides search.
 
-The PC is asked at home first and then through its public route, the way Guidance
-does (`PCRoutes` in MangaLibrary): `https://192.168.1.197:7711` for 2 s, and on a
+Load/Save still asks the PC at home first and then through its public route, the way
+Guidance does (`PCRoutes` in MangaLibrary): `https://192.168.1.197:7711` for 2 s, and on a
 transport failure `https://pc-apps.veron3.space/manga` (Hetzner, see environment
 `services/hetzner-pc`, "pc-apps") with the system's certificate trust. Home is then
 skipped for 45 s. An HTTP status from either address is final, and a Save is sent
@@ -474,8 +478,8 @@ once, to the address that just answered the status request. The same key goes to
 The app reads the addresses and key from the ignored
 `Resources/Native/BackupConfig.json` (`url`, `publicURL`, `key`) and trusts the PC's
 mkcert CA from `Resources/Native/LocalCA.cer` for the home address only; without the
-file there are no PC controls, without `publicURL` none away from home. Built apps
-contain the key: never publish or share them.
+file there are no PC controls or search, without `publicURL` none away from home and
+no search. Built apps contain the key: never publish or share them.
 
 ## Build, test, deploy
 
@@ -594,11 +598,11 @@ checks and native compilation/signing, but do not make simulator availability a
 prerequisite for delivering an update.
 
 Home search's visual check is `scripts/check-search.py --device UUID --app APP --output DIR`, run
-the same way on an unsuffixed `SIMULATOR=1` Scythe build. It uses the real site and the real PC
-search (a few searches, a fraction of a cent) and saves a screenshot per step: the box arriving
+the same way on an unsuffixed `SIMULATOR=1` Scythe build. It uses the real site and the real
+search service (a few searches, a fraction of a cent) and saves a screenshot per step: the box arriving
 mid-list without moving the cards (measured), the spinner, the matches at the top, the result after
 a relaunch, the usual order and place back after emptying the box, the empty box at the top, and
-the spinner in the box for a search typed there (only visible for a query the PC has not cached).
+the spinner in the box for a search typed there (only visible for a query the service has not cached).
 It uninstalls the app afterwards.
 
 The offline reader check is `scripts/check-reader.py --device UUID --app APP --output DIR`,

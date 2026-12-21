@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { handler } from './backups.mjs';
-import { ModelUnavailable, OpencodeModel, ReplyError, Search, SearchInputError, buildPrompt, orderTitles, parseReply } from './search.mjs';
+import { ModelUnavailable, OpencodeGoModel, ReplyError, Search, SearchInputError, buildPrompt, orderTitles, parseReply, readOpencodeGoKey, searchModelsFromEnvironment } from './search.mjs';
 
 const titles = [{ id: 'b', title: 'Genius Magic Swordsman Returns' }, { id: 'a', title: 'Return of the Mount Hua Sect' }, { id: 'c', title: 'The Dignity of a Chaebol' }];
 const temporary = () => fs.mkdtempSync(path.join(os.tmpdir(), 'manga-search-'));
@@ -106,43 +106,132 @@ test('HTTP: same key as Load/Save; status, search, input errors and model failur
     assert.equal((await fetch(`http://127.0.0.1:${server.address().port}/api/reader-backups/manual/manga-reader/qimanga/status`, { headers })).status, 200, 'Load/Save unchanged');
 });
 
-test('OpenCode: one session per question with the tool-less agent and no permissions, always deleted', async t => {
-    const calls = [];
-    let reply = { type: 'assistant', content: [{ type: 'text', text: 'hi' }] };
+function sse(res, payloads) {
+    res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+    for (const data of payloads) res.write(`data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`);
+    res.end();
+}
+
+/** Local stand-in for https://opencode.ai/inference/go/openai/v1 (records each request). */
+async function modelServer(t, respond) {
+    const requests = [];
     const server = http.createServer(async (req, res) => {
-        let body = '';
-        for await (const chunk of req) body += chunk;
-        calls.push({ method: req.method, url: req.url, auth: req.headers.authorization, body: body ? JSON.parse(body) : null });
-        const json = value => res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(value));
-        if (req.method === 'POST' && req.url === '/api/session') return json({ data: { id: 'ses_1' } });
-        if (req.url === '/api/session/ses_1/message') return json({ data: [{ type: 'user', text: 'q' }, reply] });
-        if (req.url === '/api/experimental/session/ses_1/wait' && reply === 'hang') return;  // never answers
-        return json({ data: {} });
+        let raw = '';
+        for await (const chunk of req) raw += chunk;
+        const entry = { method: req.method, url: req.url, headers: req.headers, body: raw ? JSON.parse(raw) : null };
+        requests.push(entry);
+        await respond(entry, res, requests.length - 1);
     }).listen(0, '127.0.0.1');
     await new Promise(resolve => server.once('listening', resolve));
-    t.after(async () => { server.closeAllConnections(); await new Promise(resolve => server.close(resolve)); });
-    const opencode = new OpencodeModel({ name: 'haiku', model: { providerID: 'opencode-go', id: 'claude-haiku-5-5', variant: 'xhigh' },
-        url: `http://127.0.0.1:${server.address().port}`, password: 'pw', directory: '/srv/search' });
+    t.after(async () => { server.closeAllConnections?.(); await new Promise(resolve => server.close(resolve)); });
+    return { requests, url: `http://127.0.0.1:${server.address().port}/v1` };
+}
 
-    assert.equal(await opencode.ask('say hi and only hi', { timeout: 5000 }), 'hi');
-    assert.deepEqual(calls.map(c => `${c.method} ${c.url}`), ['POST /api/session', 'POST /api/session/ses_1/prompt', 'POST /api/experimental/session/ses_1/wait',
-        'GET /api/session/ses_1/message', 'DELETE /api/session/ses_1']);
-    assert.equal(calls[0].auth, 'Basic ' + Buffer.from('opencode:pw').toString('base64'));
-    assert.deepEqual(calls[0].body, { agent: 'answer', title: 'manga search', model: { providerID: 'opencode-go', id: 'claude-haiku-5-5', variant: 'xhigh' },
-        location: { directory: '/srv/search' }, permissions: [{ action: '*', resource: '*', effect: 'deny' }] });
-    assert.deepEqual(calls[1].body, { text: 'say hi and only hi' });
+test('OpenCode Go direct HTTP: DeepSeek V4.1 Flash with reasoning_effort none, stable session, SSE text', async t => {
+    const { requests, url } = await modelServer(t, (entry, res) => sse(res, [
+        { choices: [{ delta: { reasoning_content: '' } }] },
+        { choices: [{ delta: { content: '{"matches":' } }] },
+        { choices: [{ delta: { content: '[{"i":1,"c":95}]}' }, finish_reason: 'stop' }] },
+        { choices: [], usage: { prompt_tokens: 10, completion_tokens: 5, completion_tokens_details: { reasoning_tokens: 0 } } },
+    ]));
+    const model = new OpencodeGoModel({ name: 'deepseek', model: 'deepseek-v4.1-flash', effort: 'none', url, apiKey: () => 'test-key', sessionKey: 'manga-search' });
+    assert.equal(await model.ask('USER PROMPT', { timeout: 5000, provider: 'qimanga' }), '{"matches":[{"i":1,"c":95}]}');
+    const req = requests[0];
+    assert.equal(req.method, 'POST');
+    assert.equal(req.url, '/v1/chat/completions');
+    assert.equal(req.headers.authorization, 'Bearer test-key');
+    assert.equal(req.body.model, 'deepseek-v4.1-flash');
+    assert.equal(req.body.reasoning_effort, 'none');
+    assert.equal(req.body.stream, true);
+    assert.equal(req.body.messages[0].role, 'system');
+    assert.equal(req.body.messages[1].role, 'user');
+    assert.equal(req.body.messages[1].content, 'USER PROMPT');
+    const session = req.headers['x-opencode-session'];
+    assert.match(session, /^ses_[0-9a-f]{64}$/);
+    for (const name of ['x-opencode-session-id', 'x-session-affinity', 'x-session-id']) assert.equal(req.headers[name], session);
+    await model.ask('again', { timeout: 5000, provider: 'qimanga' });
+    assert.equal(requests[1].headers['x-opencode-session'], session, 'the same provider keeps its session for prefix caching');
+    await model.ask('again', { timeout: 5000, provider: 'asurascans' });
+    assert.notEqual(requests[2].headers['x-opencode-session'], session, 'another provider gets another session');
+    await model.ask('again', { timeout: 5000 });
+    assert.notEqual(requests[3].headers['x-opencode-session'], session, 'a call without a provider has its own session');
+});
 
-    calls.length = 0;
-    reply = { type: 'assistant', content: [], error: { type: 'provider.free-limit', message: 'Free usage limit reached', retryAfterMs: 60_000 } };
-    const before = Date.now();
-    const refused = await opencode.ask('x', { timeout: 5000 }).catch(error => error);
-    assert.ok(refused instanceof ModelUnavailable && refused.retryAt >= before + 60_000);
-    assert.equal(calls.at(-1).method, 'DELETE');
+test('OpenCode Go direct HTTP: provider limits name the reset; a generic short 429 retries on the same session', async t => {
+    let mode = 'limit', shortCount = 0;
+    const { requests, url } = await modelServer(t, (entry, res) => {
+        if (mode === 'limit') {
+            res.writeHead(429, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: { type: 'rate_limit', message: 'Too many requests', retryAfterMs: 120000 } }));
+        } else if (mode === 'long') {
+            res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '58' });
+            res.end(JSON.stringify({ error: { type: 'rate_limit_error', message: 'Rate limit exceeded. Please try again later.' } }));
+        } else {
+            shortCount += 1;
+            if (shortCount === 1) {
+                res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': '0.01' });
+                res.end(JSON.stringify({ error: { type: 'rate_limit_error', message: 'Rate limit exceeded. Please try again later.' } }));
+            } else sse(res, [{ choices: [{ delta: { content: 'ok' }, finish_reason: 'stop' }] }]);
+        }
+    });
+    const model = new OpencodeGoModel({ name: 'deepseek', model: 'deepseek-v4.1-flash', effort: 'none', url, apiKey: 'test-key' });
 
-    calls.length = 0;
-    reply = 'hang';
-    await assert.rejects(opencode.ask('x', { timeout: 300 }), ModelUnavailable);
-    assert.deepEqual(calls.slice(-2).map(c => `${c.method} ${c.url}`), ['POST /api/session/ses_1/interrupt', 'DELETE /api/session/ses_1']);
+    let before = Date.now();
+    let error = await model.ask('x', { timeout: 5000 }).catch(value => value);
+    assert.ok(error instanceof ModelUnavailable);
+    assert.ok(error.retryAt >= before + 100000 && error.retryAt <= Date.now() + 130000, 'retryAfterMs is the reset time');
+    assert.equal(requests.length, 1);
+
+    mode = 'long';
+    before = Date.now();
+    error = await model.ask('x', { timeout: 5000 }).catch(value => value);
+    assert.ok(error instanceof ModelUnavailable);
+    assert.ok(error.retryAt >= before + 50000, 'a long Retry-After is a real provider limit');
+    assert.equal(requests.length, 2);
+
+    mode = 'short';
+    assert.equal(await model.ask('x', { timeout: 5000, provider: 'qimanga' }), 'ok');
+    assert.equal(requests.length, 4);
+    assert.equal(requests[3].headers['x-opencode-session'], requests[2].headers['x-opencode-session'], 'retry keeps the session');
+});
+
+test('search models use the OpenCode Go key file or environment and DeepSeek no-reasoning', async t => {
+    const root = temporary();
+    fs.writeFileSync(path.join(root, 'opencode-go.key'), 'file-key\n', { mode: 0o600 });
+    const saved = { OPENCODE_API_KEY: process.env.OPENCODE_API_KEY, OPENCODE_API_KEY_FILE: process.env.OPENCODE_API_KEY_FILE, OPENCODE_DATA_HOME: process.env.OPENCODE_DATA_HOME };
+    t.after(() => {
+        for (const [name, value] of Object.entries(saved)) {
+            if (value === undefined) delete process.env[name];
+            else process.env[name] = value;
+        }
+    });
+    delete process.env.OPENCODE_API_KEY;
+    delete process.env.OPENCODE_API_KEY_FILE;
+    process.env.OPENCODE_DATA_HOME = path.join(root, 'empty');
+    assert.equal(readOpencodeGoKey(root), 'file-key');
+    process.env.OPENCODE_API_KEY = 'env-key';
+    assert.equal(readOpencodeGoKey(root), 'env-key');
+    delete process.env.OPENCODE_API_KEY;
+
+    const { requests, url } = await modelServer(t, (entry, res) => sse(res, [{ choices: [{ delta: { content: 'hi' } }] }]));
+    const models = searchModelsFromEnvironment(root, { url });
+    assert.deepEqual(models.map(m => [m.name, m.model, m.effort]), [['deepseek', 'deepseek-v4.1-flash', 'none']]);
+    assert.equal(await models[0].ask('x', { timeout: 5000 }), 'hi');
+    assert.equal(requests[0].headers.authorization, 'Bearer file-key');
+    assert.equal(requests[0].body.reasoning_effort, 'none');
+});
+
+test('search passes the provider to the model for per-catalog session routing', async () => {
+    const calls = [];
+    const main = { name: 'deepseek', async ask(text, options) {
+        calls.push({ text, options });
+        return text === 'say hi and only hi' ? 'hi' : '{"matches":[]}';
+    } };
+    const search = new Search({ root: temporary(), models: [main] });
+    assert.deepEqual(await search.status(), { ready: true });
+    assert.deepEqual(await search.search('qimanga', 'q', titles), { matches: [] });
+    assert.equal(calls[1].options.provider, 'qimanga');
+    assert.equal(calls[1].options.timeout, 50_000);
 });
 
 test('search: entries no search can use are left out, not a failed search (EzScans lists a series with an empty slug)', async () => {

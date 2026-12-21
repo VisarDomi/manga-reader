@@ -24,7 +24,8 @@ final class PCSave {
 
     // Native/BackupConfig.json ({url, publicURL, key}: the home address, the public route, the
     // key for both) and the PC's CA (Native/LocalCA.cer) are private build inputs; without the
-    // file there are no PC controls (Load/Save, search), without `publicURL` none away from home.
+    // file there are no PC controls (Load/Save) or search, without `publicURL` none away from
+    // home and no search.
     static func routes() -> PCRoutes? {
         guard let file = Bundle.main.url(forResource: "BackupConfig", withExtension: "json", subdirectory: "Native"),
               let config = (try? JSONSerialization.jsonObject(with: Data(contentsOf: file))) as? [String: Any],

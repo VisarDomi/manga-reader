@@ -97,53 +97,56 @@ enum PCRouteChecks {
         try await searchRequests()
     }
 
-    // Home search (PCSearch): long requests sent once to the address that answered Load/Save's status.
+    // Home search (PCSearch): long requests sent once to the public HTTPS route (Hetzner), with
+    // the key, never home and never gated on the PC's Load/Save status.
     static func searchRequests() async throws {
         let searchStatus = "api/manga-reader/search/asurascans/status", search = "api/manga-reader/search/asurascans"
-        var pc = routes(Clock())
-        var client = PCSearch(routes: pc, provider: "asurascans")
-        expect(pc.homeSlow.http.configuration.resourceTimeout == 150 && pc.awaySlow?.http.configuration.resourceTimeout == 150
-               && pc.homeSlow.http.configuration.trust?.host == home && pc.awaySlow?.http.configuration.trust == nil,
-               "Long requests have their own sessions with 150 s, the bundled CA for home only")
-        PCProtocol.script([home: .status(200), away: .status(200)], bodies: [homeBase + searchStatus: "{\"ready\":true}"])
+        let pc = routes(Clock())
+        let client = PCSearch(routes: pc, provider: "asurascans")
+        expect(pc.awaySlow?.http.configuration.resourceTimeout == 150 && pc.awaySlow?.http.configuration.trust == nil
+               && pc.home.http.configuration.resourceTimeout == 5 && pc.home.http.configuration.trust?.host == home,
+               "The public long-request session has 150 s and system trust; home uses 5 s and the bundled CA")
+        PCProtocol.script([home: .status(200), away: .status(200)], bodies: [awayBase + searchStatus: "{\"ready\":true}"])
         var ready = await client.available()
         var seen = PCProtocol.requests()
-        expect(ready && seen.map(\.url) == [homeBase + status, homeBase + searchStatus], "At home: Load/Save's status, then search's status at home")
-        expect(seen[1].timeout == 100 && seen[1].key == "fixture-key", "The search status may take 100 s and carries the key")
+        expect(ready && seen.map(\.url) == [awayBase + searchStatus], "Search asks the public route directly, never home or the PC status")
+        expect(asked() == ["GET away"] && seen[0].timeout == 100 && seen[0].key == "fixture-key", "The search status may take 100 s and carries the key")
 
-        PCProtocol.script([home: .status(200), away: .status(200)], bodies: [homeBase + searchStatus: "{\"ready\":false}"])
+        PCProtocol.script([home: .failure(.timedOut), away: .status(200)], bodies: [awayBase + searchStatus: "{\"ready\":false}"])
         ready = await client.available()
-        expect(!ready, "A PC whose model is not answering does not offer search")
-        PCProtocol.script([home: .status(200), home + " GET": .status(200), away: .status(200)], bodies: [homeBase + searchStatus: "not json"])
+        expect(!ready && asked() == ["GET away"], "A service saying not ready does not offer search; home is not tried")
+        PCProtocol.script([away: .status(200)], bodies: [awayBase + searchStatus: "not json"])
         ready = await client.available()
-        expect(!ready, "An unreadable status does not offer search")
-        PCProtocol.script([home: .failure(.timedOut), away: .failure(.timedOut)])
+        expect(!ready && asked() == ["GET away"], "An unreadable status does not offer search")
+        PCProtocol.script([away: .failure(.timedOut)])
         ready = await client.available()
-        expect(!ready, "An unreachable PC does not offer search")
+        expect(!ready && asked() == ["GET away"], "An unreachable public route does not offer search and does not try home")
 
-        pc = routes(Clock()); client = PCSearch(routes: pc, provider: "asurascans")
-        PCProtocol.script([home: .failure(.cannotConnectToHost), away: .status(200)],
+        PCProtocol.script([home: .status(200), away: .status(200)],
                           bodies: [awayBase + search: "{\"matches\":[{\"id\":\"lord\",\"confidence\":95}]}"])
         let matches = try await client.search("lord levels up", titles: [(id: "lord", title: "The Lord Who Levels Up by Devouring")])
         seen = PCProtocol.requests()
-        expect(matches == [SearchMatch(id: "lord", confidence: 95)], "Away from home the search answers through the public route")
-        expect(asked() == ["GET home", "GET away", "POST away"] && seen[2].url == awayBase + search && seen[2].timeout == 140, "once, allowed 140 s")
-        let sent = try JSONSerialization.jsonObject(with: seen[2].body ?? Data()) as? [String: Any]
+        expect(matches == [SearchMatch(id: "lord", confidence: 95)], "The search answers on the public route")
+        expect(asked() == ["POST away"] && seen[0].url == awayBase + search && seen[0].timeout == 140 && seen[0].key == "fixture-key",
+               "once, allowed 140 s, carrying the key")
+        let sent = try JSONSerialization.jsonObject(with: seen[0].body ?? Data()) as? [String: Any]
         expect(sent?["query"] as? String == "lord levels up" && (sent?["titles"] as? [[String: String]])?.first == ["id": "lord", "title": "The Lord Who Levels Up by Devouring"],
                "It sends the query and the catalog's titles")
 
-        pc = routes(Clock()); client = PCSearch(routes: pc, provider: "asurascans")
-        PCProtocol.script([home: .status(200), home + " POST": .failure(.timedOut), away: .status(200)])
-        let error = await thrown { _ = try await client.search("x", titles: [(id: "a", title: "A")]) }
-        expect((error as? URLError)?.code == .timedOut && asked() == ["GET home", "POST home"], "A search that times out at home is not repeated on the public route")
-        PCProtocol.script([home: .status(200), away: .status(200)])
-        _ = try await pc.get(status)
-        expect(asked() == ["GET home"], "and a slow answer does not start the 45 s skip")
-
-        PCProtocol.script([home: .status(200), home + " POST": .status(503), away: .status(200)])
+        PCProtocol.script([away: .status(503)])
         let refused = await thrown { _ = try await client.search("x", titles: [(id: "a", title: "A")]) }
-        expect(refused != nil && asked() == ["GET home", "POST home"], "A refused search (503) is a failure, not an empty result")
-        print("PASS: Home search asks the PC like Load/Save, with long requests sent once")
+        expect(refused != nil && asked() == ["POST away"], "A refused search (503) is a failure, not an empty result")
+        PCProtocol.script([away: .status(401)], bodies: [awayBase + searchStatus: "{\"error\":\"Backup access key required\"}"])
+        ready = await client.available()
+        expect(!ready && asked() == ["GET away"], "A refused status (401) does not offer search")
+
+        let homeOnly = routes(Clock(), publicRoute: nil)
+        let homeClient = PCSearch(routes: homeOnly, provider: "asurascans")
+        PCProtocol.script([home: .status(200)])
+        ready = await homeClient.available()
+        let noRoute = await thrown { _ = try await homeClient.search("x", titles: [(id: "a", title: "A")]) }
+        expect(!ready && noRoute != nil && PCProtocol.requests().isEmpty, "Without an HTTPS public route search is unavailable and never asks home")
+        print("PASS: Home search uses the Hetzner HTTPS route directly with the key, independent of home and the PC")
     }
 
     static func homeFirst() async throws {

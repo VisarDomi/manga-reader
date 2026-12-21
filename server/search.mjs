@@ -1,42 +1,52 @@
 // Home search for the manga apps. The phone sends what was typed and its catalog's titles; a
-// language model, reached through a local, stripped OpenCode server (manga-search-opencode.service:
-// one tool-less agent, no plugins, MCP, project files or instructions; it signs in with the owner's
-// existing OpenCode login), answers the titles it
-// thinks were meant with a confidence, and the phone moves those to the top.
+// language model answers the titles it thinks were meant with a confidence, and the phone moves
+// those to the top.
 //
-// - Two models, the main one first and a fallback (SEARCH_MODELS). Search is offered while either
-//   answers "say hi and only hi" with "hi". A pass counts for five minutes, a failure for one
-//   (longer when the provider names a reset time); a model known to be down is skipped meanwhile.
+// - The model is DeepSeek V4.1 Flash on the owner's OpenCode Go plan, asked with
+//   reasoning_effort "none" over the gateway's direct OpenAI-compatible HTTP API (the same
+//   transport as eb1-linux/battle-ai/eb_ai/opencode_transport.py). No reasoning tokens.
+// - Search is offered while the model answers "say hi and only hi" with "hi". A pass counts for
+//   five minutes, a failure for one (longer when the provider names a reset time).
 // - The same query on the same set of titles is answered from a durable cache (no model work).
 // - Only titles the phone sent can come back, at most 20, best first; a reply that does not
 //   parse is a failure, not an empty result, and does not take search offline (an unreachable
-//   OpenCode or a provider refusal does).
+//   model or a provider refusal does).
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
 import { durableWrite, privateDirectory } from './durable.mjs';
 
 export const SEARCH_ROOT = path.join(os.homedir(), '.local/share/manga-reader/search');
-// The models, on the owner's OpenCode Go plan, in the order they are asked (server/README.md, "Search"):
-// Claude Haiku 5.5 at xhigh reasoning, then GLM-5.3-Flash at high while Haiku is unavailable.
+export const PROVIDERS = ['asurascans', 'ezmanga', 'qimanga', 'yakshacomics', 'scythescans', 'luacomic', 'violetscans'];
+// The one search model, on the owner's OpenCode Go plan: DeepSeek V4.1 Flash with no reasoning.
+// (OpenCode's CLI rejects the "#none" effort variant; the gateway accepts reasoning_effort "none".)
 export const SEARCH_MODELS = [
-    { name: 'haiku', ref: { providerID: 'opencode-go', id: 'claude-haiku-5-5', variant: 'xhigh' } },
-    { name: 'glm', ref: { providerID: 'opencode-go', id: 'glm-5.3-flash', variant: 'high' } },
+    { name: 'deepseek', ref: { providerID: 'opencode-go', id: 'deepseek-v4.1-flash' }, effort: 'none' },
 ];
-export const OPENCODE_URL = 'http://127.0.0.1:7712';
+export const OPENCODE_GO_URL = 'https://opencode.ai/inference/go/openai/v1';
+export const SEARCH_SYSTEM_PROMPT = "Answer the user's message directly with text only and nothing else. You have no tools.";
 
 const READY_FOR = 5 * 60_000;
 const OFFLINE_FOR = 60_000;
 const OFFLINE_AT_MOST = 24 * 3600_000;
 const CHECK_TIMEOUT = 30_000;
-const SEARCH_TIMEOUT = 50_000;  // per model; the phone waits for both
+const SEARCH_TIMEOUT = 50_000;  // the phone waits up to 140 s
 const MAX_MATCHES = 20;
 const MAX_QUERY = 200;
 const MAX_TITLES = 5000;
 const MAX_ID = 300;
 const MAX_TITLE = 400;
 const CACHE_ENTRIES = 500;
+const MAX_REPLY_BYTES = 4 * 1024 * 1024;
+// A generic 429 is a short concurrency throttle, not the Go usage allowance; retry with backoff.
+const TRANSIENT_429_RETRIES = 4;
+const TRANSIENT_429_BASE_DELAY = 500;
+const TRANSIENT_429_MAX_DELAY = 8000;
+const TRANSIENT_429_MAX_RETRY_AFTER = 20;  // seconds; a longer Retry-After is a real limit
+const TRANSIENT_429_MAX_TOTAL_WAIT = 15_000;  // ms within the request's own timeout
+const USAGE_LIMIT_WORDS = ['5-hour', 'five-hour', 'weekly', 'monthly', 'usage limit', 'quota', 'allowance', 'subscription', 'insufficient_quota', 'free usage'];
 
 /** The request itself is wrong (400); everything else the model or OpenCode did is 503. */
 export class SearchInputError extends Error {}
@@ -104,8 +114,8 @@ function usableTitles(query, titles) {
 
 export class Search {
     /**
-     * `models`: [{ name, ask(text, { timeout }) }], main first. `ask` answers text or throws
-     * (ModelUnavailable when the model or OpenCode cannot answer).
+     * `models`: [{ name, ask(text, { timeout, provider }) }], main first. `ask` answers text or
+     * throws (ModelUnavailable when the model cannot answer).
      */
     constructor({ root, models, now = () => Date.now() }) {
         this.root = root; this.models = models; this.now = now;
@@ -166,7 +176,7 @@ export class Search {
         if (cached) return { matches: cached.matches };
         // The same search already asked (a repeated Enter, or the phone retrying): share it.
         if (!this.running.has(key)) {
-            this.running.set(key, this.ask(buildPrompt(ordered, normalized), ordered)
+            this.running.set(key, this.ask(buildPrompt(ordered, normalized), ordered, provider)
                 .then(matches => { this.remember(key, matches); return matches; })
                 .finally(() => this.running.delete(key)));
         }
@@ -174,12 +184,12 @@ export class Search {
     }
 
     /** The main model, else the fallback; a model known to be down is not asked. */
-    async ask(prompt, ordered) {
+    async ask(prompt, ordered, provider) {
         let failure = new ModelUnavailable('No search model is available');
         for (const model of this.models) {
             if (this.known(model) === false) continue;
             try {
-                const matches = parseReply(await model.ask(prompt, { timeout: SEARCH_TIMEOUT }), ordered);
+                const matches = parseReply(await model.ask(prompt, { timeout: SEARCH_TIMEOUT, provider }), ordered);
                 this.mark(model, true);
                 return matches;
             } catch (error) {
@@ -200,71 +210,219 @@ export class Search {
     }
 }
 
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+function retryAfterMs(value) {
+    if (value === null || value === undefined) return null;
+    const text = String(value).trim();
+    if (!text) return null;
+    const seconds = Number(text);
+    if (Number.isFinite(seconds) && seconds > 0) return Math.round(seconds * 1000);
+    const when = Date.parse(text);
+    if (Number.isFinite(when)) { const ms = when - Date.now(); return ms > 0 ? ms : null; }
+    return null;
+}
+
+function resetFromMessage(message) {
+    if (typeof message !== 'string') return null;
+    const match = /(?:try again|resets?|retry|available)[^.\n]{0,30}?(\d+(?:\.\d+)?)\s*(s|sec(?:ond)?s?|m|min(?:ute)?s?|h|hours?)/i.exec(message);
+    if (!match) return null;
+    const factor = match[2].toLowerCase().startsWith('h') ? 3600_000 : match[2].toLowerCase().startsWith('m') ? 60_000 : 1000;
+    return Math.round(Number(match[1]) * factor);
+}
+
+// Classify an HTTP or stream error: is it a provider limit (and when is the reset), and is it
+// the gateway's short generic 429 throttle that EB AI retries on the same session?
+function classifyFailure(status, error, headers, message) {
+    const now = Date.now();
+    const bodyMs = Number.isFinite(error?.retryAfterMs) ? error.retryAfterMs
+        : Number.isFinite(error?.data?.retryAfterMs) ? error.data.retryAfterMs : null;
+    const headerMs = headers && typeof headers.get === 'function' ? retryAfterMs(headers.get('retry-after')) : null;
+    const type = String(error?.type || '').toLowerCase();
+    const text = `${message || ''} ${type}`.toLowerCase();
+    const usageLimit = USAGE_LIMIT_WORDS.some(word => text.includes(word));
+    let retryAt = null, explicitReset = false, shortHeader = false;
+    if (Number.isFinite(bodyMs) && bodyMs > 0) { retryAt = now + bodyMs; explicitReset = true; }
+    else if (headerMs !== null && headerMs > 0) {
+        retryAt = now + headerMs; explicitReset = true;
+        shortHeader = headerMs <= TRANSIENT_429_MAX_RETRY_AFTER * 1000;
+    } else {
+        const fromMessage = resetFromMessage(message);
+        if (fromMessage) { retryAt = now + fromMessage; explicitReset = true; }
+    }
+    const limit = status === 429 || /rate|limit|quota|429/.test(type) || /rate limit|usage limit|too many requests|quota/i.test(message || '');
+    const transient = status === 429 && !usageLimit && (!explicitReset || shortHeader);
+    return {
+        limit, transient, retryAt, usageLimit,
+        retryDelay: shortHeader ? headerMs : null,
+    };
+}
+
+async function readStream(response, deadline) {
+    const reader = response.body?.getReader();
+    if (!reader) return { text: await response.text(), error: null };
+    const decoder = new TextDecoder();
+    let buffer = '', text = '', error = null, bytes = 0;
+    const handleLine = line => {
+        if (!line.startsWith('data:')) return;
+        const data = line.slice(5).trim();
+        if (!data || data === '[DONE]') return;
+        let event;
+        try { event = JSON.parse(data); } catch { return; }
+        if (event?.error || event?.type === 'error') { error = event; return; }
+        const choice = Array.isArray(event?.choices) ? event.choices[0] : null;
+        const delta = choice?.delta || choice?.message;
+        if (delta && typeof delta.content === 'string') text += delta.content;
+    };
+    try {
+        while (!error) {
+            if (Date.now() >= deadline) throw new ModelUnavailable('Search model timed out');
+            const { value, done } = await reader.read();
+            if (done) break;
+            if (!value) continue;
+            bytes += value.byteLength;
+            if (bytes > MAX_REPLY_BYTES) throw new ReplyError('Search reply is too large');
+            buffer += decoder.decode(value, { stream: true });
+            let newline;
+            while ((newline = buffer.indexOf('\n')) >= 0) {
+                const line = buffer.slice(0, newline).trim();
+                buffer = buffer.slice(newline + 1);
+                handleLine(line);
+                if (error) break;
+            }
+        }
+        if (!error) handleLine(buffer.trim());
+    } finally {
+        try { await reader.cancel(); } catch { /* already closed */ }
+    }
+    return { text, error };
+}
+
 /**
- * The local OpenCode server (manga-search-opencode.service), used the way OpenCode's own clients
- * use it: one short session per question, with the tool-less `answer` agent and every
- * permission denied, deleted afterwards.
+ * DeepSeek V4.1 Flash on OpenCode Go over the gateway's direct OpenAI-compatible HTTP API.
+ * Sends reasoning_effort:"none" and a stable per-purpose x-opencode-session header so the
+ * gateway can keep the conversation (prompt prefix) on one backend.
  */
-export class OpencodeModel {
-    /** `password`: the server's password, or a function that reads it when asked. */
-    constructor({ name, model, url = OPENCODE_URL, password, directory, fetch = globalThis.fetch }) {
-        this.name = name; this.url = url; this.directory = directory; this.model = model; this.fetch = fetch;
-        this.password = typeof password === 'function' ? password : () => password;
+export class OpencodeGoModel {
+    constructor({
+        name, model, providerID = 'opencode-go', effort = null, url = OPENCODE_GO_URL, apiKey,
+        fetch = globalThis.fetch, systemPrompt = SEARCH_SYSTEM_PROMPT, sessionKey = 'manga-search',
+    }) {
+        this.name = name; this.model = model; this.providerID = providerID; this.effort = effort;
+        this.url = url.replace(/\/$/, ''); this.apiKey = apiKey; this.fetch = fetch;
+        this.systemPrompt = systemPrompt; this.sessionKey = sessionKey;
     }
 
-    async call(method, route, body, signal) {
-        const password = this.password();
-        if (!password) throw new ModelUnavailable('The search OpenCode server is not set up');
-        const response = await this.fetch(this.url + route, {
-            method, signal, body: body === undefined ? undefined : JSON.stringify(body),
-            headers: { Authorization: 'Basic ' + Buffer.from('opencode:' + password).toString('base64'), 'Content-Type': 'application/json' },
-        });
-        const text = await response.text();
-        if (!response.ok) throw new ModelUnavailable(`OpenCode ${method} ${route}: ${response.status}`);
-        return text ? JSON.parse(text) : null;
+    key() {
+        const value = typeof this.apiKey === 'function' ? this.apiKey() : this.apiKey;
+        return typeof value === 'string' && value.trim() ? value.trim() : null;
     }
 
-    async ask(text, { timeout }) {
-        const signal = AbortSignal.timeout(timeout);
-        let session;
-        try {
-            session = (await this.call('POST', '/api/session', {
-                agent: 'answer', title: 'manga search', model: this.model, location: { directory: this.directory },
-                permissions: [{ action: '*', resource: '*', effect: 'deny' }],
-            }, signal)).data.id;
-            await this.call('POST', `/api/session/${session}/prompt`, { text }, signal);
-            await this.call('POST', `/api/experimental/session/${session}/wait`, undefined, signal);
-            const messages = (await this.call('GET', `/api/session/${session}/message`, undefined, signal)).data;
-            let reply = '', failure = null;
-            for (const message of Array.isArray(messages) ? messages : messages?.items ?? []) {
-                if (message.type !== 'assistant') continue;
-                for (const part of message.content ?? []) if (part.type === 'text') reply += part.text ?? '';
-                if (message.error) failure = message.error;
+    sessionId(provider) {
+        const purpose = provider ? `${this.sessionKey}:${provider}` : this.sessionKey;
+        return 'ses_' + createHash('sha256').update(`${this.providerID}/${this.model}|${purpose}`).digest('hex');
+    }
+
+    async ask(text, { timeout = SEARCH_TIMEOUT, provider = null } = {}) {
+        const key = this.key();
+        if (!key) throw new ModelUnavailable('OpenCode Go API key is unavailable');
+        const deadline = Date.now() + timeout;
+        const session = this.sessionId(provider);
+        const headers = {
+            Authorization: 'Bearer ' + key,
+            'Content-Type': 'application/json',
+            Accept: 'text/event-stream',
+            'User-Agent': 'manga-search/1.0',
+            'x-opencode-session-id': session,
+            'x-session-affinity': session,
+            'X-Session-Id': session,
+            'x-opencode-session': session,
+            'x-opencode-project': 'manga-reader',
+            'x-opencode-client': 'manga-reader',
+        };
+        const body = {
+            model: this.model,
+            messages: [{ role: 'system', content: this.systemPrompt }, { role: 'user', content: text }],
+            stream: true, stream_options: { include_usage: true },
+        };
+        if (this.effort && this.effort !== 'default') body.reasoning_effort = this.effort;
+        const payload = JSON.stringify(body);
+        let retries = 0, waited = 0;
+        for (;;) {
+            const remaining = deadline - Date.now();
+            if (remaining <= 0) throw new ModelUnavailable('Search model timed out');
+            let outcome;
+            try {
+                const response = await this.fetch(`${this.url}/chat/completions`, {
+                    method: 'POST', headers, body: payload, signal: AbortSignal.timeout(remaining),
+                });
+                if (!response.ok) {
+                    const raw = (await response.text().catch(() => '')).slice(0, 65536);
+                    let data = {};
+                    try { data = raw ? JSON.parse(raw) : {}; } catch { data = {}; }
+                    const detail = data?.error && typeof data.error === 'object' ? data.error : (data && typeof data === 'object' ? data : {});
+                    const message = String(detail?.message || data?.message || raw.slice(0, 500) || `HTTP ${response.status}`);
+                    outcome = { failure: classifyFailure(response.status, detail, response.headers, message), message };
+                } else {
+                    const stream = await readStream(response, deadline);
+                    if (!stream.error) return stream.text;
+                    const event = stream.error;
+                    const detail = event?.error && typeof event.error === 'object' ? event.error : event;
+                    const message = String(detail?.message || detail?.type || 'OpenCode Go stream error');
+                    const status = Number(detail?.status || detail?.statusCode || event?.status || 0);
+                    outcome = { failure: classifyFailure(status, detail, response.headers, message), message };
+                }
+            } catch (error) {
+                if (error instanceof ModelUnavailable || error instanceof ReplyError) throw error;
+                if (error?.name === 'TimeoutError' || error?.name === 'AbortError') throw new ModelUnavailable('Search model timed out');
+                throw new ModelUnavailable('Search model unreachable: ' + (error?.message || String(error)));
             }
-            if (failure) {
-                const retryAt = Number.isFinite(failure.retryAfterMs) ? Date.now() + failure.retryAfterMs : null;
-                throw new ModelUnavailable(failure.message || failure.type || 'Model error', retryAt);
+            const failure = outcome.failure;
+            if (failure.transient && retries < TRANSIENT_429_RETRIES) {
+                const delay = failure.retryDelay ?? Math.min(TRANSIENT_429_MAX_DELAY, TRANSIENT_429_BASE_DELAY * (2 ** retries));
+                if (waited + delay <= TRANSIENT_429_MAX_TOTAL_WAIT && Date.now() + delay < deadline) {
+                    retries += 1; waited += delay; await sleep(delay); continue;
+                }
             }
-            return reply;
-        } catch (error) {
-            if (session && signal.aborted) await this.call('POST', `/api/session/${session}/interrupt`).catch(() => {});
-            throw error instanceof ModelUnavailable ? error : new ModelUnavailable(error.message);
-        } finally {
-            if (session) await this.call('DELETE', `/api/session/${session}`).catch(() => {});
+            const unavailable = new ModelUnavailable(outcome.message, failure.retryAt);
+            if (failure.limit) unavailable.retryAt = failure.retryAt;
+            throw unavailable;
         }
     }
 }
 
-/** The OpenCode server's password (opencode-serve.sh writes it on its first start), read when asked. */
-export function readOpencodePassword(root = SEARCH_ROOT) {
-    if (process.env.OPENCODE_SERVER_PASSWORD) return process.env.OPENCODE_SERVER_PASSWORD;
+/** The OpenCode Go API key: environment, key file, or the PC's OpenCode credential database (read-only). */
+export function readOpencodeGoKey(root = SEARCH_ROOT) {
+    if (process.env.OPENCODE_API_KEY?.trim()) return process.env.OPENCODE_API_KEY.trim();
+    for (const file of [process.env.OPENCODE_API_KEY_FILE, path.join(root, 'opencode-go.key')]) {
+        if (!file) continue;
+        try {
+            const key = fs.readFileSync(file, 'utf8').trim();
+            if (key) return key;
+        } catch (error) { if (error.code !== 'ENOENT') console.error('OpenCode key file unreadable:', file, error.message); }
+    }
     try {
-        const line = fs.readFileSync(path.join(root, 'opencode.env'), 'utf8').split('\n').find(l => l.startsWith('OPENCODE_SERVER_PASSWORD='));
-        return line?.slice('OPENCODE_SERVER_PASSWORD='.length).trim() || null;
+        const dataHome = process.env.OPENCODE_DATA_HOME || path.join(os.homedir(), '.local/share');
+        const dbPath = path.join(dataHome, 'opencode', 'opencode.db');
+        if (!fs.existsSync(dbPath)) return null;
+        const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite');
+        const db = new DatabaseSync(dbPath, { readOnly: true });
+        try {
+            const row = db.prepare('select value from credential where integration_id = ? and active = 1 order by time_updated desc limit 1').get('opencode-go');
+            if (!row?.value) return null;
+            const data = JSON.parse(row.value);
+            return typeof data?.key === 'string' && data.key ? data.key : null;
+        } finally { db.close(); }
     } catch { return null; }
 }
 
-/** SEARCH_MODELS on the local OpenCode server (manga-search-opencode.service). */
-export function searchModelsFromEnvironment(root = SEARCH_ROOT) {
-    return SEARCH_MODELS.map(({ name, ref }) => new OpencodeModel({ name, model: ref, password: () => readOpencodePassword(root), directory: path.join(root, 'workspace') }));
+/** SEARCH_MODELS, as direct OpenCode Go HTTP models. */
+export function searchModelsFromEnvironment(root = SEARCH_ROOT, options = {}) {
+    let cachedKey = null;
+    const apiKey = options.apiKey ?? (() => cachedKey ??= readOpencodeGoKey(root));
+    return SEARCH_MODELS.map(({ name, ref, effort }) => new OpencodeGoModel({
+        name, model: ref.id, providerID: ref.providerID, effort,
+        url: options.url ?? process.env.OPENCODE_GO_URL ?? OPENCODE_GO_URL,
+        apiKey, fetch: options.fetch,
+    }));
 }

@@ -1,0 +1,34 @@
+[Unit]
+Description=Manga Reader Home search (DeepSeek V4.1 Flash, no reasoning; 127.0.0.1:7713)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=mangasearch
+Group=mangasearch
+WorkingDirectory=/opt/manga-search
+Environment=MANGA_SEARCH_PORT=7713
+Environment=MANGA_SEARCH_ROOT=/var/lib/manga-search
+EnvironmentFile=/etc/manga-search.env
+ExecStart=/usr/bin/node /opt/manga-search/search-server.mjs
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+UMask=0077
+StateDirectory=manga-search
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+MemoryMax=256M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

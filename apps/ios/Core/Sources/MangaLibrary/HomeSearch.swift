@@ -1,10 +1,10 @@
 import Foundation
 import KitNet
 
-// Home's search box. Pressing Enter sends what was typed and the catalog's titles to the PC
-// (server/search.mjs), which asks a language model; the titles it answers move to the top of
-// Home, best first, the rest following in their usual order. The box is offered only while the
-// PC answers and its model says hi (PCSearch.available).
+// Home's search box. Pressing Enter sends what was typed and the catalog's titles to the
+// search service (server/search.mjs, hosted on Hetzner), which asks a language model; the titles
+// it answers move to the top of Home, best first, the rest following in their usual order. The
+// box is offered only while the service answers and its model says hi (PCSearch.available).
 
 public struct SearchMatch: Codable, Sendable, Equatable {
     public var id: String
@@ -19,7 +19,7 @@ public struct SearchResult: Codable, Sendable, Equatable {
     public init(query: String, matches: [SearchMatch]) { self.query = query; self.matches = matches }
 }
 
-// The search's state machine. Home feeds it events (the PC's availability, Enter, an emptied box,
+// The search's state machine. Home feeds it events (the service's availability, Enter, an emptied box,
 // an answer, a failure) and performs the effects it returns, in order. Each request has its own
 // number: an answer or failure for anything but the current request changes nothing.
 public struct HomeSearch: Sendable, Equatable {
@@ -131,9 +131,11 @@ public enum SearchOrder {
     }
 }
 
-// The PC's search (server/search.mjs, /api/manga-reader/search/<site>), reached like Load/Save:
-// home first, then the public route, with the same key. Both calls can take long (the PC asks a
-// language model), so they go to the address that just answered Load/Save's quick status.
+// The Home search service (server/search-server.mjs on Hetzner,
+// /api/manga-reader/search/<site>), reached directly on the public HTTPS route with the same key
+// as Load/Save. It never asks the home address and does not need the PC to be up, so search works
+// on any network that can reach Hetzner. Both calls can take long (the service asks a language
+// model), so they use the long-timeout public session.
 @MainActor
 public final class PCSearch {
     static let statusWait: TimeInterval = 100
@@ -147,12 +149,11 @@ public final class PCSearch {
         self.provider = provider
     }
 
-    private var probe: String { "api/reader-backups/manual/manga-reader/\(provider)/status" }
     private var path: String { "api/manga-reader/search/\(provider)" }
 
-    // Whether to offer search: the PC answers and its model said hi.
+    // Whether to offer search: the public service answers and its model said hi.
     public func available() async -> Bool {
-        guard let response = try? await routes.slow(path + "/status", probe: probe, timeout: Self.statusWait),
+        guard let response = try? await routes.publicSlow(path + "/status", timeout: Self.statusWait),
               (200..<300).contains(response.status),
               let object = try? JSONSerialization.jsonObject(with: response.data) as? [String: Any] else { return false }
         return object["ready"] as? Bool == true
@@ -163,7 +164,7 @@ public final class PCSearch {
         struct Body: Encodable { let query: String; let titles: [Entry] }
         struct Reply: Decodable { let matches: [SearchMatch] }
         let body = try JSONEncoder().encode(Body(query: query, titles: titles.map { Entry(id: $0.id, title: $0.title) }))
-        let response = try await routes.slow(path, method: "POST", body: body, probe: probe, timeout: Self.searchWait)
+        let response = try await routes.publicSlow(path, method: "POST", body: body, timeout: Self.searchWait)
         guard response.status == 200 else { throw StoreError.invalid("Search failed (\(response.status))") }
         return try JSONDecoder().decode(Reply.self, from: response.data).matches
     }

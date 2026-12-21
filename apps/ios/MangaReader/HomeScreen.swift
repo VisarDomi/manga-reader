@@ -10,8 +10,8 @@ import MangaSources
 // and the newest chapters, coloured by where reading stands (read, partly read, locked with
 // its countdown), then "First chapter". The phone's copy shows at once; the site is asked
 // again in the background (and with a pull) and the cards on screen stay where they are.
-// Above the cards, while the PC and its model answer, a search box (HomeSearch): Enter moves
-// the series the PC's model thinks were meant to the top.
+// Above the cards, while the search service (Hetzner) and its model answer, a search box
+// (HomeSearch): Enter moves the series the model thinks were meant to the top.
 @MainActor
 final class HomeScreen: UIViewController, LiveScreen, UITableViewDataSource, UITableViewDelegate, UITableViewDataSourcePrefetching, HomeCellDelegate {
     struct State: Codable {

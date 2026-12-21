@@ -19,7 +19,7 @@ enum Route: Codable, Hashable, Sendable {
 }
 
 // The app: one site (chosen at build time), its catalog, reading progress and downloads
-// (Library), the screens, and the PC's Load, Save and search.
+// (Library), the screens, the PC's Load/Save and the Home search client.
 @MainActor
 final class AppController {
     static let shared = AppController()
@@ -28,7 +28,7 @@ final class AppController {
     let pipeline = ImagePipeline(memoryLimit: 192 << 20, concurrency: 6)
     lazy var covers = CoverImages(files: library.images, pipeline: pipeline) { [weak library = library] in library?.coverVersion($0) ?? 0 }
     let pc: PCSave?
-    // Home's search box (HomeSearch): offered while the PC answers and its model says hi.
+    // Home's search box (HomeSearch): offered while the Hetzner search service and its model answer.
     let search: PCSearch?
     let root: URL
     private(set) var navigation: LiveNavigationController!

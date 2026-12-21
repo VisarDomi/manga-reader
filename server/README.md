@@ -1,8 +1,10 @@
 # PC Load/Save and Home search
 
+## PC Load/Save
+
 The manga apps show **Load** and **Save** under Home's loaded count when this
 server answers (`backups.mjs`, HTTPS on port 7711). The app side is described in
-[apps/ios/README.md](../apps/ios/README.md#pc-load-and-save).
+[apps/ios/README.md](../apps/ios/README.md#pc-loadsave-and-home-search).
 
 - `GET /api/reader-backups/manual/manga-reader/<provider>/status` only reports
   availability; it never reads or transfers reading state.
@@ -27,7 +29,8 @@ get the PC's address and that key from the ignored
 `apps/ios/Resources/Native/LocalCA.cer`. Built app bundles contain the key: never
 publish them. Keep that folder, key included, when moving the service to another PC;
 a new key or address means updating `BackupConfig.json` and redeploying all seven
-apps.
+apps. The same process also answers Home search at home for older app builds; new
+builds use the Hetzner search service directly.
 
 ```sh
 systemctl --user status manga-reader-backups.service --no-pager
@@ -39,61 +42,77 @@ Every response is `no-store`, and requests without the key get 401. Files are
 written durably: temporary file, fsync, rename, directory fsync. This is a local-PC
 backup, not protection against losing the PC.
 
-# Home search
+## Home search
 
 The manga apps' Home has a search box (apps/ios/README.md, "Home"). Pressing Enter sends what
-was typed and the catalog's titles here; a language model answers the titles it thinks were
-meant, each with a confidence, and the phone moves those to the top. `search.mjs`, served by the
-same process and key as Load/Save:
+was typed and the catalog's titles to the search service; a language model answers the titles it
+thinks were meant, each with a confidence, and the phone moves those to the top.
+
+The service runs on **Hetzner** (`manga-search.service`, `server/search-server.mjs`, listening on
+`127.0.0.1:7713` only). The existing edge prefix `https://pc-apps.veron3.space/manga` routes the
+two search calls straight to it (Caddy strips `/manga`), so search works on any network and does
+not need the PC or the home router. The apps send the same `X-Reader-Backup-Key` as Load/Save;
+the service checks it in constant time and fails closed if the key is missing. No key is in Git.
+The edge allowlist is defined in environment `services/hetzner-pc/pc_apps.py`.
 
 - `GET /api/manga-reader/search/<provider>/status` → `{"ready": true|false}`: whether the phone
-  shows the box. Ready while the main model or the fallback answers "say hi and only hi" with
-  "hi". A pass counts for five minutes, a failure for one, or until the reset time the provider
-  names; a model known to be down is skipped meanwhile.
+  shows the box. Ready while the model answers "say hi and only hi" with "hi". A pass counts for
+  five minutes, a failure for one, or until the reset time the provider names; a model known to
+  be down is skipped meanwhile.
 - `POST /api/manga-reader/search/<provider>` with `{"query", "titles": [{"id", "title"}]}` →
   `{"matches": [{"id", "confidence"}]}`, best first, at most 20, only ids that were sent. 400 for
-  a malformed request, 503 when neither model answers usefully. A reply that is not the asked-for
-  JSON fails that search but does not take the model offline.
+  a malformed request, 503 when the model does not answer usefully. A reply that is not the
+  asked-for JSON fails that search but does not take the model offline.
 - **Pitfall: the titles are the site's catalog as it is, and sites list junk.** EzScans lists a
   series with an empty slug; when one bad entry made the whole request a 400, EzScans' search
   failed every time while the other six worked (November 21). Entries no search can use (empty
   id, blank title, too long, a repeated id) are now left out; only a request with nothing usable
   is a 400. Validate per entry, never per request, for anything taken from a site. The log line
-  of a refused request carries its reason (`journalctl --user -u manga-reader-backups.service`).
-- The same query (trimmed, lower case) on the same set of titles is answered from
-  `~/.local/share/manga-reader/search/cache.json` (500 entries, written durably) without asking a
-  model. Titles are sorted before the prompt, so catalog order does not matter.
+  of a refused request carries its reason (`journalctl -u manga-search`).
+- The same query (trimmed, lower case) on the same set of titles is answered from a durable
+  cache (500 entries, `/var/lib/manga-search/cache.json` on Hetzner; written atomically) without
+  asking a model. Titles are sorted before the prompt, so catalog order does not matter.
 
-Models (`SEARCH_MODELS` in `search.mjs`), on the owner's OpenCode Go plan: **Claude Haiku 5.5 at
-xhigh reasoning**, then **GLM-5.3-Flash at high** while Haiku is unavailable. Changing them is that
-one constant and `systemctl --user restart manga-reader-backups.service`. A QiScans search
-(1,040 titles, about 12,000 tokens) took 4.9 s on Haiku xhigh and costs about $0.002; Scythe's
-71 titles cost a tenth of that. On November 20 GLM-5.3-Flash (default effort) answered in 3.6 s
-median, DeepSeek V4.1 Flash 8.9 s and GLM-5.3 18 s, all with the right title first in 8 of 8 test
-searches. OpenCode's free DeepSeek was dropped: its allowance is small, undocumented and shared by
-everything on the PC (testing used up a day's allowance), and it refused calls that did not come
-from OpenCode's own command line.
+### Model (DeepSeek V4.1 Flash, no reasoning)
 
-The models are reached through a stripped OpenCode server, `manga-search-opencode.service`
-(a copy is in this folder; chezmoi restores the installed one), on `127.0.0.1:7712` only:
+`SEARCH_MODELS` in `search.mjs` is one model, on the owner's OpenCode Go plan:
+**`opencode-go/deepseek-v4.1-flash` with `reasoning_effort: "none"`**, over OpenCode Go's direct
+OpenAI-compatible HTTP API (`https://opencode.ai/inference/go/openai/v1/chat/completions`). This is
+the same transport used by `eb1-linux/battle-ai/eb_ai/opencode_transport.py`: `reasoning_effort`
+`none` avoids reasoning tokens (high emits 7k-10k reasoning tokens and took 156 s in EB), the
+gateway accepts it even though OpenCode's CLI rejects the `#none` variant, and a stable
+`x-opencode-session` header per purpose (here per provider) keeps prompt prefixes cacheable. A
+generic short 429 is retried on the same session with bounded backoff; a provider limit (including
+`retryAfterMs` or a long `Retry-After`) sets the offline/retry time. Search measured about 1 s
+for the status check and a small catalog against the live API.
 
-- `search/opencode-serve.sh` creates `~/.local/share/manga-reader/search/{workspace,opencode/*}`
-  and the server password (`opencode.env`, mode 600) on its first start, then runs
-  `opencode serve` with `search/opencode.json`: one agent (`answer`) with no tools and every
-  permission denied, no plugins, MCP servers, LSP, formatters, snapshots, sharing, project config,
-  Claude Code files or instructions, and only the `opencode-go` provider. Its configuration, state
-  and cache folders are its own.
-- Its data folder is the owner's `~/.local/share/opencode`, so it signs in with the existing
-  OpenCode Go login (the one T3 Code and the owner's OpenCode use); no key is copied. Each question
-  is a short session there (`manga search`), deleted as soon as it is answered.
-- `backups.mjs` reads the password from `opencode.env` at each request, so either service can
-  start first or be restarted alone.
-- Away from home the two calls pass the public route with 90 s and 120 s limits
-  (environment `services/hetzner-pc/pc_apps.py`).
+The API key is read from `OPENCODE_API_KEY` (the Hetzner unit gets it from
+`/etc/manga-search.env`, mode 0600, with `MANGA_SEARCH_ACCESS_KEY` too), or
+`OPENCODE_API_KEY_FILE` / `~/.local/share/manga-reader/search/opencode-go.key`, or the PC's
+existing OpenCode credential store (`~/.local/share/opencode/opencode.db`, read-only, the same
+login T3 Code/OpenCode use). On the PC, `manga-reader-backups.service` uses that same model
+code, so no stripped OpenCode server is needed; the old `manga-search-opencode.service` is
+retired.
+
+### Hetzner deployment and checks
+
+The code is in `server/search.mjs`, `server/search-server.mjs`, `server/durable.mjs`; the unit is
+`server/manga-search.service`. Install/update with:
 
 ```sh
-journalctl --user -u manga-reader-backups.service -n 50 --no-pager   # each request, and why a refused one was
-systemctl --user status manga-search-opencode.service --no-pager
-journalctl --user -u manga-search-opencode.service -n 50 --no-pager
-npm run test:server        # Load/Save and search, with stand-in models and a stand-in OpenCode
+server/deploy-hetzner.sh                    # code + unit + restart; requires /etc/manga-search.env
+server/deploy-hetzner.sh --install-secrets  # first time: write /etc/manga-search.env from this PC's keys (never printed)
+cd ../../environment/services/hetzner-pc && python3 pc_apps.py install edge && python3 pc_apps.py check
 ```
+
+```sh
+ssh erdal@157.90.28.14 'systemctl status manga-search --no-pager'
+ssh erdal@157.90.28.14 'journalctl -u manga-search -n 50 --no-pager'
+curl -sS -H "X-Reader-Backup-Key: $(cat ~/.local/share/manga-reader/backups/access-key)" \
+  https://pc-apps.veron3.space/manga/api/manga-reader/search/asurascans/status
+npm run test:server   # Load/Save, search state/cache, direct DeepSeek HTTP model and the Hetzner server
+```
+
+The state directory `/var/lib/manga-search` (mode 0700, user `mangasearch`) holds only the
+disposable search cache; no reading state is on Hetzner. Built app bundles contain the access
+key: never publish them.

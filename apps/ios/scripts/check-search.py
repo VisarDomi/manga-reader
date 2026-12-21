@@ -3,7 +3,7 @@
 
   check-search.py --device UUID --app .../ScytheReader.app --output DIR [--query TEXT --expect ID]
 
-Uses the real site and the real PC search (a few searches cost a fraction of a cent); takes the
+Uses the real site and the real search service (a few searches cost a fraction of a cent); takes the
 screenshots the owner checks the visuals with, and asserts what can be measured:
   1. Home restored mid-list: the box arrives (the PC's model said hi) without moving the cards.
   3. Enter: the spinner, then the matches at the top with the box above them.
