@@ -222,16 +222,22 @@ applies EXIF orientation before a page box is published.
   be weeks old.
   Chapter IDs are `<series>-chapter-<n>[.m][-k]` (`-chapter-194-2` is 194).
   Coin-locked chapters carry `center-lock`. Pages come from the `ts_reader.run`
-  data's default source. Until November 2026 that script was a base64 `data:` URI;
-  since then it is inline (as on Violet), and its images are on the website itself
-  (`/wp-content/uploads/`, the website's budget) instead of `i*.wp.com`. Both forms
-  are read (`Web.readerData`). On November 19, 2026 home, series and chapter pages
-  answered `cf-cache-status: DYNAMIC` in 0.5 to 1.2 s; the no-cache-busting rule
-  stays until slow origin renders are shown to be gone for good.
+  JSON script's default source, read from inline scripts or base64 `data:` URI
+  scripts with a balanced JSON scanner; the series title comes from the `.allc`
+  link in the DOM (not HTML regexes). Until November 2026 the script was a base64
+  `data:` URI; since then it is inline (as on Violet), and its images are on the
+  website itself (`/wp-content/uploads/`, the website's budget) instead of
+  `i*.wp.com`. Both forms are read (`Web.readerData`). On November 19, 2026 home,
+  series and chapter pages answered `cf-cache-status: DYNAMIC` in 0.5 to 1.2 s;
+  the no-cache-busting rule stays until slow origin renders are shown to be gone
+  for good.
 - **Yaksha** (WordPress, Madara theme). A missing chapter answers 200 with the
-  series page: it counts as unavailable. The list is each chapter row's own link
-  (reading the number after "Chapter" lost titled chapters such as "Chapter 3 -
-  Ashen City" and decimal ones such as `chapter-1-1` in 18 of 62 series).
+  series page: it counts as unavailable (the body is `manga-page` without
+  `reading-manga`). Pages are `img.wp-manga-chapter-img` elements in the DOM and
+  the series title is the `/manga/...` breadcrumb link, read with libxml2 rather
+  than regex. The list is each chapter row's own link (reading the number after
+  "Chapter" lost titled chapters such as "Chapter 3 - Ashen City" and decimal
+  ones such as `chapter-1-1` in 18 of 62 series).
 - **Violet** (WordPress, MangaReader theme; `violetmanga.com`, formerly
   `violetscans.org`, whose site key the app keeps). Every page is sent
   `Cache-Control: no-store`, which is why the Safari version could not keep it; the
@@ -243,9 +249,11 @@ applies EXIF orientation before a page box is published.
   that or a short page ends the catalog, and a failed request throws (ending the
   walk on one would drop every series not yet read). A chapter is its address's own
   path part (`<series>-chapter-<n>`). Pages come from the inline `ts_reader.run`
-  data's default source; the title from `HISTORY.push`. A coin-locked chapter's
-  page shows `lock-status` (unavailable); in the series list it has no link (a
-  purchase dialog) and is left out; on Home its row carries `fa-coins`.
+  default source; the title from `HISTORY.push`'s JSON (or the `.allc` link); both
+  script JSON and HTML are parsed structurally, not by regex. A coin-locked
+  chapter's page shows the `.lock-status` element (unavailable); in the series
+  list it has no link (a purchase dialog) and is left out; on Home its row carries
+  `fa-coins`.
 
 ### Request budget and queue
 

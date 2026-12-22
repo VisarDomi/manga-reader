@@ -23,6 +23,21 @@ public enum FailureReason {
             if !text.contains(String(url.errorCode)) { text += " (URLError \(url.errorCode))" }
             return clip(oneLine(text), limit)
         }
+        if let decoding = error as? DecodingError {
+            switch decoding {
+            case .keyNotFound(let key, let context):
+                let path = (context.codingPath + [key]).map(\.stringValue).joined(separator: ".")
+                return clip("JSON missing field \(path)", limit)
+            case .typeMismatch(_, let context), .valueNotFound(_, let context):
+                let path = context.codingPath.map(\.stringValue).joined(separator: ".")
+                return clip("JSON field \(path.isEmpty ? "<root>" : path) has the wrong type or is null", limit)
+            case .dataCorrupted(let context):
+                let path = context.codingPath.map(\.stringValue).joined(separator: ".")
+                return clip("Invalid JSON\(path.isEmpty ? "" : " at \(path)"): \(context.debugDescription)", limit)
+            @unknown default:
+                return clip(oneLine(String(describing: error)), limit)
+            }
+        }
         if let localized = error as? LocalizedError, let message = localized.errorDescription, !message.isEmpty {
             return clip(oneLine(message), limit)
         }

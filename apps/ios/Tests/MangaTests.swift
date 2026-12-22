@@ -58,7 +58,14 @@ struct MangaTests {
         expect(FailureReason.describe(ProviderError.invalid("Chapter page had an unexpected title: Wrong")) == "Chapter page had an unexpected title: Wrong",
                "A provider parse error keeps its exact reason")
         expect(FailureReason.describe(URLError(.timedOut)).contains("URLError"), "A transport error includes its code")
-        print("PASS: failure reasons (HTTP status, host, body detail, provider errors and URL errors)")
+        struct Fixture: Decodable { var data: [String] }
+        do {
+            _ = try JSONDecoder().decode(Fixture.self, from: Data("{}".utf8))
+            expect(false, "missing JSON field must fail")
+        } catch {
+            expect(FailureReason.describe(error) == "JSON missing field data", "A JSON decode failure names the missing field")
+        }
+        print("PASS: failure reasons (HTTP status, host, body detail, provider errors, JSON and URL errors)")
     }
 
     @MainActor
@@ -434,6 +441,8 @@ struct MangaTests {
                && inlineChapter.images[0].url == "https://scythescans.com/wp-content/uploads/2026/11/01-15.webp", "Scythe chapter from inline reader data")
         expect(try Scythe.readerData(text("scythe-chapter-inline.html"))["prevUrl"] as? String == "https://scythescans.com/\(villains)-chapter-581/",
                "Scythe previous chapter (list join) from inline reader data")
+        let tricky = #"<script>ts_reader.run({"defaultSource":"S","sources":[{"source":"S","images":["https://scythescans.com/a.jpg"]}],"note":"brace }) inside"});</script>"#
+        expect(try Scythe.images(Scythe.readerData(tricky)) == ["https://scythescans.com/a.jpg"], "Scythe reader JSON with }) inside a string")
         let listed = try Scythe.parseListed(try fixture("scythe-series.html"), slug: "magic-emperor")
         expect(listed.count == 920 && listed[0] == "magic-emperor-chapter-920", "Scythe chapter list")
         expect(Scythe.route("/worlds-strongest-troll-chapter-194-2/")! == ("worlds-strongest-troll", "worlds-strongest-troll-chapter-194-2", "194"), "Scythe collision suffix")

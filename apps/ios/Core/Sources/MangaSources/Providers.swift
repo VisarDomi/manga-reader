@@ -154,20 +154,100 @@ enum Web {
         return pairs.map { encode($0.0) + "=" + encode($0.1) }.joined(separator: "&")
     }
 
-    // A WordPress MangaReader-theme chapter page's `ts_reader.run({...})` data, in either form the
-    // sites have served: an inline script (Violet; Scythe since November 2026), or the same script
-    // moved into a base64 `data:` URI (Scythe until then). Either may appear, so both are read.
-    static func readerData(_ html: String) throws -> [String: Any] {
-        var json = first(#"ts_reader\.run\((\{[\s\S]*?\})\);?\s*</script>"#, in: html)?[1]
-        if json == nil {
-            for match in matches(#"<script defer src="data:text/javascript;base64,([A-Za-z0-9+/=]+)"></script>"#, in: html) {
-                guard let encoded = match[1], let data = Data(base64Encoded: encoded) else { continue }
-                let decoded = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-                if let found = first(#"^ts_reader\.run\((\{[\s\S]*\})\);?$"#, in: decoded)?[1] { json = found; break }
-            }
+    // Inline `<script>` blocks (attributes and body), scanned without turning the page into
+    // HTMLNode text (libxml2's HTML mode drops script bodies on Linux). A WordPress
+    // MangaReader-theme chapter page's `ts_reader.run({...})` data can be inline (Violet/Scythe
+    // now) or in a base64 data: URI script (Scythe before November 2026).
+    struct ScriptBlock { let attributes: String; let body: String }
+
+    static func scripts(_ html: String) -> [ScriptBlock] {
+        var blocks: [ScriptBlock] = []
+        var search = html.startIndex..<html.endIndex
+        while let open = html.range(of: "<script", options: .caseInsensitive, range: search) {
+            guard let tagEnd = html[open.upperBound...].firstIndex(of: ">"),
+                  let close = html.range(of: "</script>", options: .caseInsensitive,
+                                         range: html.index(after: tagEnd)..<html.endIndex) else { break }
+            blocks.append(ScriptBlock(attributes: String(html[open.upperBound..<tagEnd]),
+                                      body: String(html[html.index(after: tagEnd)..<close.lowerBound])))
+            search = close.upperBound..<html.endIndex
         }
-        guard let json, let object = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else {
-            throw ProviderError.invalid("Chapter response did not contain reader data")
+        return blocks
+    }
+
+    static func attributeValue(_ name: String, in attributes: String) -> String? {
+        let wanted = name.lowercased()
+        var index = attributes.startIndex
+        while index < attributes.endIndex {
+            while index < attributes.endIndex, attributes[index].isWhitespace { index = attributes.index(after: index) }
+            guard index < attributes.endIndex else { break }
+            let keyStart = index
+            while index < attributes.endIndex, !attributes[index].isWhitespace, attributes[index] != "=" { index = attributes.index(after: index) }
+            let key = String(attributes[keyStart..<index]).lowercased()
+            while index < attributes.endIndex, attributes[index].isWhitespace { index = attributes.index(after: index) }
+            guard index < attributes.endIndex, attributes[index] == "=" else { continue }
+            index = attributes.index(after: index)
+            while index < attributes.endIndex, attributes[index].isWhitespace { index = attributes.index(after: index) }
+            guard index < attributes.endIndex else { break }
+            let quote = attributes[index]
+            let value: String
+            if quote == "\"" || quote == "'" {
+                index = attributes.index(after: index)
+                let start = index
+                while index < attributes.endIndex, attributes[index] != quote { index = attributes.index(after: index) }
+                value = String(attributes[start..<index])
+                if index < attributes.endIndex { index = attributes.index(after: index) }
+            } else {
+                let start = index
+                while index < attributes.endIndex, !attributes[index].isWhitespace { index = attributes.index(after: index) }
+                value = String(attributes[start..<index])
+            }
+            if key == wanted { return value }
+        }
+        return nil
+    }
+
+    // The first JSON object after `marker` in `text`, finding its closing brace with a small
+    // string/escape-aware scanner instead of a regex (JSON strings may contain `})`).
+    static func jsonObject(after marker: String, in text: String) -> [String: Any]? {
+        guard let found = text.range(of: marker), let start = text[found.upperBound...].firstIndex(of: "{") else { return nil }
+        var depth = 0, inString = false, escaped = false, index = start
+        while index < text.endIndex {
+            let character = text[index]
+            if inString {
+                if escaped { escaped = false }
+                else if character == "\\" { escaped = true }
+                else if character == "\"" { inString = false }
+            } else if character == "\"" { inString = true }
+            else if character == "{" { depth += 1 }
+            else if character == "}" {
+                depth -= 1
+                if depth == 0 {
+                    let end = text.index(after: index)
+                    let json = String(text[start..<end])
+                    return (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any]
+                }
+            }
+            index = text.index(after: index)
+        }
+        return nil
+    }
+
+    static func scriptJSON(in html: String, after marker: String) -> [String: Any]? {
+        for script in scripts(html) {
+            if let object = jsonObject(after: marker, in: script.body) { return object }
+            guard let src = attributeValue("src", in: script.attributes) else { continue }
+            let prefix = "data:text/javascript;base64,"
+            if src.lowercased().hasPrefix(prefix),
+               let data = Data(base64Encoded: String(src.dropFirst(prefix.count)), options: [.ignoreUnknownCharacters]),
+               let code = String(data: data, encoding: .utf8),
+               let object = jsonObject(after: marker, in: code) { return object }
+        }
+        return nil
+    }
+
+    static func readerData(_ html: String) throws -> [String: Any] {
+        guard let object = scriptJSON(in: html, after: "ts_reader.run(") else {
+            throw ProviderError.invalid("Chapter page did not contain ts_reader.run reader data")
         }
         return object
     }
@@ -302,8 +382,9 @@ public struct Asura: MangaProvider {
         let response = try JSONDecoder().decode(HomeResponse.self, from: data)
         let origin = URL(string: "https://asurascans.com")!
         let series = try response.data.readable().compactMap { series -> HomeSeries? in
-            guard let path = Web.resolve(series.public_url, origin)?.path,
-                  let slug = Web.first("^/comics/([^/]+)$", in: path)?[1] else { return nil }
+            guard let parts = Web.resolve(series.public_url, origin)?.path.split(separator: "/").map(String.init),
+                  parts.count == 2, parts[0] == "comics" else { return nil }
+            let slug = parts[1]
             let chapters = (series.latest_chapters ?? []).prefix(5).map { chapter -> HomeChapter in
                 let unlock = SiteDate.parse(chapter.early_access_until)
                 let locked = chapter.is_premium && (chapter.early_access_until == nil || unlock.map { $0 > now } ?? true)
@@ -544,9 +625,8 @@ struct Lua: MangaProvider {
     // markup. Decode the flight stream, resolve its `$row` references and read that JSON.
     static func flightChapter(_ html: String) -> FlightChapter? {
         var stream = ""
-        for match in Web.matches(#"<script\b[^>]*>([\s\S]*?)</script>"#, in: html, options: [.caseInsensitive]) {
-            guard let raw = match[1] else { continue }
-            let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        for script in Web.scripts(html) {
+            let text = script.body.trimmingCharacters(in: .whitespacesAndNewlines)
             let prefix = "self.__next_f.push(", suffix = ")"
             guard text.hasPrefix(prefix), text.hasSuffix(suffix) else { continue }
             let argument = text[text.index(text.startIndex, offsetBy: prefix.count)..<text.index(before: text.endIndex)]
@@ -736,9 +816,9 @@ struct Scythe: MangaProvider {
 
     static func parseChapter(_ html: String, slug: String, chapterId: String) throws -> ChapterData {
         let sources = try images(try readerData(html))
-        guard let title = Web.first(#"<div class="allc">All chapters are in <a[^>]*>([^<]+)</a></div>"#, in: html)?[1]?
-                .trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else {
-            throw ProviderError.invalid("Chapter response did not contain the series title")
+        let document = try HTMLDocument(data: Data(html.utf8))
+        guard let title = try document.first(".allc a")?.normalizedText, !title.isEmpty else {
+            throw ProviderError.invalid("Chapter page did not contain the series title (.allc link)")
         }
         return ChapterData(chapterId: chapterId, seriesSlug: slug, seriesTitle: title, images: sources.map { ChapterImage(url: $0) })
     }
@@ -897,15 +977,18 @@ struct Violet: MangaProvider {
         return try Self.parseChapter(response.text, slug: slug, chapterId: chapterId)
     }
 
-    // A coin-locked chapter answers with its page and `lock-status` instead of the reader: nil.
+    // A coin-locked chapter answers with its page and `.lock-status` instead of the reader: nil.
     static func parseChapter(_ html: String, slug: String, chapterId: String) throws -> ChapterData? {
-        if html.contains("class=\"lock-status\"") { return nil }
+        let document = try HTMLDocument(data: Data(html.utf8))
+        if try document.first(".lock-status") != nil { return nil }
         let sources = try Scythe.images(try Web.readerData(html))
-        let history = Web.first(#"HISTORY\.push\(\d+,\s*(\{[\s\S]*?\})\);?"#, in: html)?[1]
-            .flatMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
-        let listed = Web.first(#"<div class="allc">All chapters are in <a[^>]*>([^<]+)</a></div>"#, in: html)?[1]
-        guard let title = ((history?["manga_title"] as? String) ?? listed)?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else {
-            throw ProviderError.invalid("Chapter response did not contain the series title")
+        let history = Web.scriptJSON(in: html, after: "HISTORY.push(")
+        let listed = try document.first(".allc a")?.normalizedText
+        let title = [history?["manga_title"] as? String, listed]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first { !$0.isEmpty }
+        guard let title else {
+            throw ProviderError.invalid("Chapter page did not contain the series title (HISTORY manga_title or .allc link)")
         }
         return ChapterData(chapterId: chapterId, seriesSlug: slug, seriesTitle: title, images: sources.map { ChapterImage(url: $0) })
     }
@@ -976,17 +1059,21 @@ struct Yaksha: MangaProvider {
     }
 
     static func parseChapter(_ html: String, slug: String, chapterId: String) throws -> ChapterData? {
-        let sources = Web.matches(#"<img\b[^>]*\bclass="wp-manga-chapter-img"[^>]*>"#, in: html).compactMap { tag in
-            tag[0].flatMap { Web.first(#"src="([^"]+)""#, in: $0)?[1] }.map { $0.replacingOccurrences(of: #"\s+"#, with: "", options: .regularExpression) }
+        let document = try HTMLDocument(data: Data(html.utf8))
+        let sources = try document.select("img.wp-manga-chapter-img").compactMap { node -> String? in
+            guard let raw = node["src"] ?? node["data-src"] else { return nil }
+            let cleaned = raw.split(whereSeparator: \.isWhitespace).joined()
+            return cleaned.isEmpty ? nil : cleaned
         }
         if sources.isEmpty {
             // A missing chapter answers with the series page itself (200, same address).
-            if let body = Web.first(#"<body[^>]*class="([^"]*)""#, in: html)?[1], body.contains("manga-page"), !body.contains("reading-manga") { return nil }
-            throw ProviderError.invalid("Chapter response contained no images")
+            let body = try document.first("body")
+            let classes = Set((body?["class"] ?? "").split(whereSeparator: \.isWhitespace).map(String.init))
+            if classes.contains(where: { $0.contains("manga-page") }) && !classes.contains("reading-manga") { return nil }
+            throw ProviderError.invalid("Chapter page contained no wp-manga-chapter-img images")
         }
-        guard let title = Web.first(#"<ol class="breadcrumb">[\s\S]*?<a[^>]*href="[^"]*/manga/[^/]+/"[^>]*>([^<]+)</a>"#, in: html)?[1]?
-                .trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else {
-            throw ProviderError.invalid("Chapter response did not contain the series title")
+        guard let title = try document.select("ol.breadcrumb a[href*=\"/manga/\"]").first?.normalizedText, !title.isEmpty else {
+            throw ProviderError.invalid("Chapter page did not contain the series title in the breadcrumb")
         }
         return ChapterData(chapterId: chapterId, seriesSlug: slug, seriesTitle: title, images: sources.map { ChapterImage(url: $0) })
     }
