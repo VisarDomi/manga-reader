@@ -194,8 +194,8 @@ public final class Library: CheckpointStore {
         Task {
             do { try await walk(full: full) }
             catch {
-                catalogError = error.localizedDescription
-                Log.network.error("Catalog: \(error.localizedDescription, privacy: .public)")
+                catalogError = FailureReason.describe(error)
+                Log.network.error("Catalog: \(FailureReason.describe(error), privacy: .public)")
             }
             refreshing = false
             NotificationCenter.default.post(name: .catalogChanged, object: nil)

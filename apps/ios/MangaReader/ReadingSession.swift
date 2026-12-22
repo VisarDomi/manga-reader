@@ -137,7 +137,7 @@ final class ReadingSession {
         guard !(error is CancellationError), let item = image(at: index) else { return nil }
         let images = library.images
         Task { await images.invalidate(item) }
-        return "Retrying image…"
+        return "Page \(index + 1) failed: \(FailureReason.describe(error, limit: 140)). Retrying…"
     }
     private func image(at index: Int) -> ImageItem? {
         locate(index).map { part, page in ImageItem(url: part.data.images[page].url, cover: false) }
@@ -204,16 +204,25 @@ final class ReadingSession {
             showMessage("Loading chapters...")
             let oldest: String?
             do { oldest = try await source.oldest(series: series, slug: slug) }
-            catch { showMessage("Failed to load chapter list — retrying…", error: true); retryOpening(); return }
-            guard let oldest else { showMessage("No chapters available — retrying…", error: true); retryOpening(); return }
+            catch {
+                showMessage("Failed to load chapter list: \(FailureReason.describe(error)). Retrying in 15 s.", error: true)
+                retryOpening(); return
+            }
+            guard let oldest else { showMessage("No chapters available for this series. Retrying in 15 s.", error: true); retryOpening(); return }
             chapterID = oldest; chapter = oldest; stateChanged?()
         }
         guard let chapterID else { return }
         if await source.savedChapter(series: series, chapterId: chapterID) == nil { showMessage("Loading...") }
         var data: ChapterData?
         do { data = try await source.chapter(series: series, slug: slug, chapterId: chapterID, urgent: true) }
-        catch { showMessage("Failed to load chapter — retrying…", error: true); retryOpening(); return }
-        guard var data else { showMessage("Chapter unavailable — retrying…", error: true); retryOpening(); return }
+        catch {
+            showMessage("Failed to load \(readerChapterLabel(chapterID)): \(FailureReason.describe(error)). Retrying in 15 s.", error: true)
+            retryOpening(); return
+        }
+        guard var data else {
+            showMessage("\(readerChapterLabel(chapterID)) unavailable (missing, locked or paid). Retrying in 15 s.", error: true)
+            retryOpening(); return
+        }
         data = await library.sized(data, series: series); show(data)
     }
 
@@ -252,7 +261,7 @@ final class ReadingSession {
                 listFetch = .waiting(until: Date().addingTimeInterval(300))
             } catch {
                 listFetch = .waiting(until: Date().addingTimeInterval(15)); retryContinuation()
-                if list == nil, !parts.isEmpty { showFooter("Failed to load chapter list", error: true) }
+                if list == nil, !parts.isEmpty { showFooter("Failed to load chapter list: \(FailureReason.describe(error))", error: true) }
             }
             continueReading()
         }
@@ -285,7 +294,7 @@ final class ReadingSession {
                 }
                 guard var data else {
                     loads[chapter] = .unavailable(retryAt: Date().addingTimeInterval(15))
-                    retryContinuation(); showFooter("Chapter unavailable", error: true); return
+                    retryContinuation(); showFooter("\(readerChapterLabel(chapter)) unavailable (missing, locked or paid)", error: true); return
                 }
                 data = await library.sized(data, series: series); loads[chapter] = .loaded
                 guard !parts.contains(where: { $0.data.chapterId == chapter }) else { return }
@@ -295,7 +304,7 @@ final class ReadingSession {
                 continueReading()
             } catch {
                 loads[chapter] = .failed(retryAt: Date().addingTimeInterval(15))
-                retryContinuation(); showFooter("Failed to load chapter", error: true)
+                retryContinuation(); showFooter("Failed to load \(readerChapterLabel(chapter)): \(FailureReason.describe(error))", error: true)
             }
         }
     }
@@ -315,6 +324,22 @@ final class ReadingSession {
 
     var debugState: [String: Any] {
         ["series": series, "chapters": parts.map(\.data.chapterId), "settledChapter": settled?.chapter ?? "",
-         "settled": settled.map { ["chapter": $0.chapter, "index": $0.index] } ?? [:], "list": list?.count ?? -1]
+         "settled": settled.map { ["chapter": $0.chapter, "index": $0.index] } ?? [:], "list": list?.count ?? -1,
+         "message": message?.text ?? "", "footer": footer?.text ?? ""]
     }
+}
+
+// "Chapter 18.1" for chapter-18-1, "Chapter 18" for chapter-18 or an Asura number.
+private func readerChapterLabel(_ id: String) -> String {
+    if id.hasPrefix("chapter-") {
+        let rest = String(id.dropFirst("chapter-".count))
+        if let dash = rest.lastIndex(of: "-"), dash != rest.startIndex {
+            let whole = rest[..<dash], part = rest[rest.index(after: dash)...]
+            if !whole.isEmpty, !part.isEmpty, whole.allSatisfy(\.isNumber), part.allSatisfy(\.isNumber) {
+                return "Chapter \(whole).\(part)"
+            }
+        }
+        return "Chapter \(rest)"
+    }
+    return "Chapter \(id)"
 }

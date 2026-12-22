@@ -739,7 +739,7 @@ final class HomeFooter: UIView {
                 available = await pc.available()
                 load.isHidden = !available
                 save.isHidden = !available
-                pcStatus.text = available ? error.localizedDescription : ""
+                pcStatus.text = available ? FailureReason.describe(error) : ""
             }
             load.isEnabled = true
             save.isEnabled = true

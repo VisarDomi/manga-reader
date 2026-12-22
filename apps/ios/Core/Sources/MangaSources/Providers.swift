@@ -530,15 +530,78 @@ struct Lua: MangaProvider {
     }
 
     static func parseChapter(_ html: String, slug: String, chapterId: String) throws -> ChapterData {
-        // `\bsrc=` also matches data-src, which some pages use.
-        let sources = Web.matches(#"<img\b[^>]*\bsrc="(https://media\.luacomic\.org/file/[^"]*/uploads/series/[^"]+\.(?:webp|jpg|png)[^"]*)"[^>]*>"#, in: html)
-            .compactMap { $0[1].map { $0.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: #"\s+"#, with: "", options: .regularExpression) } }
-        guard !sources.isEmpty else { throw ProviderError.invalid("Chapter response contained no images") }
-        guard let title = Web.first(#"<title>(.+?)\s+-\s+Chapter\s+\d+\s+-\s+Lua Comic</title>"#, in: html, options: .caseInsensitive)?[1]?
-                .trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty else {
-            throw ProviderError.invalid("Chapter response did not contain the series title")
+        guard let chapter = flightChapter(html) else {
+            throw ProviderError.invalid("Chapter page did not contain the site's chapter data")
         }
-        return ChapterData(chapterId: chapterId, seriesSlug: slug, seriesTitle: title, images: sources.map { ChapterImage(url: $0) })
+        guard !chapter.images.isEmpty else { throw ProviderError.invalid("Chapter page's chapter data had no images") }
+        return ChapterData(chapterId: chapterId, seriesSlug: slug, seriesTitle: chapter.title, images: chapter.images.map { ChapterImage(url: $0) })
+    }
+
+    struct FlightChapter { let title: String; let images: [String] }
+
+    // Lua's pages are Next.js: the real chapter data is the React Server Components payload in
+    // the `self.__next_f.push` scripts (`chapter_data.images`, `series.title`), not the rendered
+    // markup. Decode the flight stream, resolve its `$row` references and read that JSON.
+    static func flightChapter(_ html: String) -> FlightChapter? {
+        var stream = ""
+        for match in Web.matches(#"<script\b[^>]*>([\s\S]*?)</script>"#, in: html, options: [.caseInsensitive]) {
+            guard let raw = match[1] else { continue }
+            let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let prefix = "self.__next_f.push(", suffix = ")"
+            guard text.hasPrefix(prefix), text.hasSuffix(suffix) else { continue }
+            let argument = text[text.index(text.startIndex, offsetBy: prefix.count)..<text.index(before: text.endIndex)]
+            guard let array = try? JSONSerialization.jsonObject(with: Data(argument.utf8)) as? [Any],
+                  array.count >= 2, let chunk = array[1] as? String else { continue }
+            stream += chunk
+        }
+        guard !stream.isEmpty else { return nil }
+        var rows: [String: Any] = [:]
+        for line in stream.split(separator: "\n", omittingEmptySubsequences: false) {
+            guard let colon = line.firstIndex(of: ":") else { continue }
+            let id = String(line[..<colon])
+            guard !id.isEmpty, id.allSatisfy(\.isHexDigit) else { continue }
+            let payload = line[line.index(after: colon)...]
+            if let value = try? JSONSerialization.jsonObject(with: Data(payload.utf8), options: [.fragmentsAllowed]) { rows[id] = value }
+        }
+        guard !rows.isEmpty else { return nil }
+        for value in rows.values {
+            if let data = chapterData(in: value, rows: rows) { return data }
+        }
+        return nil
+    }
+
+    private static func chapterData(in value: Any, rows: [String: Any], depth: Int = 0) -> FlightChapter? {
+        guard depth < 20 else { return nil }
+        if let dict = value as? [String: Any] {
+            if let rawChapter = dict["chapter_data"], let chapterData = resolve(rawChapter, rows: rows) as? [String: Any],
+               let rawImages = resolve(chapterData["images"], rows: rows) as? [Any],
+               let rawSeries = dict["series"], let series = resolve(rawSeries, rows: rows) as? [String: Any],
+               let title = (series["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+                let images = rawImages.compactMap { $0 as? String }
+                    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { $0.hasPrefix("https://") }
+                return FlightChapter(title: title, images: images)
+            }
+            for child in dict.values { if let found = chapterData(in: child, rows: rows, depth: depth + 1) { return found } }
+        } else if let array = value as? [Any] {
+            for child in array { if let found = chapterData(in: child, rows: rows, depth: depth + 1) { return found } }
+        }
+        return nil
+    }
+
+    private static func resolve(_ value: Any?, rows: [String: Any], depth: Int = 0) -> Any? {
+        guard depth < 16, let value else { return nil }
+        if let text = value as? String {
+            if text.hasPrefix("$"), let target = rows[String(text.dropFirst())] { return resolve(target, rows: rows, depth: depth + 1) }
+            return text
+        }
+        if let dict = value as? [String: Any] {
+            var resolved: [String: Any] = [:]
+            for (key, child) in dict { resolved[key] = resolve(child, rows: rows, depth: depth + 1) ?? NSNull() }
+            return resolved
+        }
+        if let array = value as? [Any] { return array.map { resolve($0, rows: rows, depth: depth + 1) ?? NSNull() } }
+        return value
     }
 
     // One list representation, one request per page. Racing the warm 30-row API

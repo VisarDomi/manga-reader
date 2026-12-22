@@ -42,7 +42,23 @@ struct MangaTests {
         try await readerPairOverridesSavedPosition()
         try await foregroundRevokesBackgroundRefresh()
         try await PCRouteChecks.run()
+        failureReason()
         SearchChecks.run()
+    }
+
+    static func failureReason() {
+        let html = HTTPStatusError(status: 403, url: URL(string: "https://luacomic.org/series/x/chapter-18-1")!,
+                                   body: Data("<html><head><title>Just a moment...</title></head></html>".utf8))
+        expect(FailureReason.describe(html) == "HTTP 403 from luacomic.org: Just a moment...", "An HTML error names the HTTP status, host and page title")
+        let json = HTTPStatusError(status: 503, url: URL(string: "https://pc-apps.veron3.space/manga/api/x")!,
+                                   body: Data(#"{"error":"Search unavailable"}"#.utf8))
+        expect(FailureReason.describe(json) == "HTTP 503 from pc-apps.veron3.space: Search unavailable", "A JSON error names its message")
+        let plain = HTTPStatusError(status: 429, url: URL(string: "https://luacomic.org/x")!, retryAfter: 30, body: Data("slow down".utf8))
+        expect(FailureReason.describe(plain) == "HTTP 429 from luacomic.org: slow down (retry after 30 s)", "A rate limit names its wait")
+        expect(FailureReason.describe(ProviderError.invalid("Chapter page had an unexpected title: Wrong")) == "Chapter page had an unexpected title: Wrong",
+               "A provider parse error keeps its exact reason")
+        expect(FailureReason.describe(URLError(.timedOut)).contains("URLError"), "A transport error includes its code")
+        print("PASS: failure reasons (HTTP status, host, body detail, provider errors and URL errors)")
     }
 
     @MainActor
@@ -389,6 +405,15 @@ struct MangaTests {
         expect(lua.nextCursor == "all:1" && lua.total == 662 && lua.series[0].chapters.first?.chapterId == "chapter-79" && lua.series[0].chapters.first?.label == "Chapter 79", "Lua home")
         let luaChapter = try Lua.parseChapter(try text("lua-chapter.html"), slug: "i-am-living-an-unmarried-life-with-a-terminally-ill-lover", chapterId: "chapter-79")
         expect(!luaChapter.images.isEmpty && luaChapter.images.allSatisfy { $0.url.hasPrefix("https://media.luacomic.org/file/") } && !luaChapter.seriesTitle.isEmpty, "Lua chapter images and title")
+        let luaDecimal = try Lua.parseChapter(try text("lua-chapter-decimal.html"), slug: "flirting-with-the-villains-dad", chapterId: "chapter-18-1")
+        expect(luaDecimal.images.count == 1 && luaDecimal.images[0].url.hasPrefix("https://media.luacomic.org/file/") && luaDecimal.seriesTitle == "Flirting With the Villain's Dad" && luaDecimal.chapterId == "chapter-18-1",
+               "Lua decimal chapter number (Chapter 18.1) read from the Next.js chapter data, one-page chapter")
+        do {
+            _ = try Lua.parseChapter("<html><head><title>Unexpected</title></head><body></body></html>", slug: "s", chapterId: "chapter-1")
+            expect(false, "Lua must reject a page without the Next.js chapter data")
+        } catch {
+            expect(FailureReason.describe(error).contains("did not contain the site's chapter data"), "Lua parse failure names the missing chapter data")
+        }
         let luaList = try Lua.parseListPage(try fixture("lua-chapters.json"))
         expect(luaList.last == 3 && luaList.chapters.count == 30 && luaList.chapters[0] == "chapter-79", "Lua list page")
         print("PASS: Lua")

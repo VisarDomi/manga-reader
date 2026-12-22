@@ -74,10 +74,13 @@ Reader
   once the chapter is on screen, again every 5 minutes while the newest listed
   chapter is read (a reader can stay open for days), and on return to the app. A
   failed list or newer chapter is retried after 15 s.
-- "Chapter unavailable" when the site has no readable chapter (missing, locked or
-  paid); the reader does not skip to a later one. Also "Failed to load chapter",
-  "Failed to load chapter list", "No chapters available". Pages that fail to load
-  are asked again.
+- A failure names the chapter and the concrete reason: an unavailable chapter says
+  `Chapter 18.1 unavailable (missing, locked or paid)`; a failed request says
+  `Failed to load Chapter 18.1: HTTP 403 from luacomic.org: …`, a parse error
+  (`Chapter page did not contain the site's chapter data`) or the transport error,
+  then retries in 15 s. Pages that fail to load show `Page N failed: <reason>.
+  Retrying…`. The reader does not skip to a later chapter; the footer and message
+  text are also in `debug-state.json`.
 - Half a screen of space above the first page and below the last. Pinch or double
   tap zooms; the back swipe is off while zoomed. The screen does not lock while
   reading.
@@ -204,7 +207,11 @@ applies EXIF orientation before a page box is published.
   then the whole catalog in one answer (offset pages repeat and skip series that
   share a sort key). Lists use one representation of 1000 rows per page in both
   foreground and background, avoiding speculative duplicate queries on opening.
-  Chapter pages put some images in `data-src` instead of `src`; both are read.
+  Chapter pages are Next.js: the app decodes the React Server Components
+  `self.__next_f` stream and reads the chapter's own `chapter_data.images` and
+  `series.title` (resolving `$row` references; decimal chapters such as
+  `Chapter 18.1`/`chapter-18-1` and one-page chapters work), not the rendered
+  HTML markup.
 - **Scythe** (WordPress, MangaReader theme, parsed with libxml2). Never
   cache-bust: the origin renders an uncached page in 6 to 85 s (its feed and REST
   API took over 40 s), so only Cloudflare-cached pages are read. The cached series
